@@ -13,7 +13,8 @@ from pymysql.constants import COMMAND
 
 from . import config
 from .api_cache_store import CacheStore
-from .repositories.tables import month_range, month_str, normalize_month_code
+from .repositories.super_chat import sc_history_select
+from .repositories.tables import month_range, month_str, normalize_month_code, sc_log_table_name
 from .runtime_state import SHANGHAI
 
 BASE_TABLES = ("room_info", "room_stats_monthly", "room_blind_box_monthly")
@@ -131,9 +132,19 @@ class SnapshotReader:
             return self.read_entries(start, end)
         if prefix in {"live_session", "live_session_15m_stats"}:
             return self.read_sessions(prefix, month)
+        historical = month != month_str()
+        if prefix == "super_chat_log" and historical:
+            if normalize_month_code(month) != month:
+                raise ValueError("invalid SC month")
+            if self.has_archive(sc_log_table_name(month)):
+                start, end = month_range(month)
+                return self.query(
+                    sc_history_select(month, "send_time >= %s AND send_time < %s"),
+                    (start, end, start, end),
+                )
         table = (
             f"{prefix}_{month}"
-            if month != month_str() and f"{prefix}_{month}" in self.metadata
+            if historical and f"{prefix}_{month}" in self.metadata
             else prefix
         )
         if not TABLE_PATTERN.fullmatch(table):
@@ -144,6 +155,18 @@ class SnapshotReader:
             f"SELECT * FROM `{table}` WHERE `{name}` >= %s AND `{name}` < %s",
             (start, end),
         )
+
+    def has_archive(self, archive: str) -> bool:
+        found = self.query(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s "
+            "AND TABLE_NAME=%s",
+            (config.DB_CONFIG["db"], archive),
+        )
+        if not any(row["TABLE_NAME"] == archive for row in found):
+            self.metadata.discard(archive)
+            return False
+        self.metadata.add(archive)
+        return True
 
     def read_sessions(self, prefix: str, month: str) -> list[dict]:
         """Include unarchived cross-month sessions and late bucket writes."""
@@ -160,15 +183,8 @@ class SnapshotReader:
         # Read hot rows before discovering archives. If a copy/delete commits
         # concurrently, this transaction retains its pre-copy rows in the hot
         # snapshot. Fresh metadata also covers archives absent from discovery.
-        found = self.query(
-            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s "
-            "AND TABLE_NAME=%s",
-            (config.DB_CONFIG["db"], archive),
-        )
-        if not any(row["TABLE_NAME"] == archive for row in found):
-            self.metadata.discard(archive)
+        if not self.has_archive(archive):
             return hot
-        self.metadata.add(archive)
         archived = self.query(f"SELECT * FROM `{archive}` WHERE month=%s", (month,))
         # Separate SELECTs tolerate different column sets in older archives.
         # A hot replay/correction takes precedence over its archived copy.

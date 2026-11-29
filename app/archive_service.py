@@ -7,12 +7,6 @@ Owns the four archive migrations that Todo 5 extracts out of ``gift.py``:
 * :func:`archive_live_session`
 * :func:`archive_room_live_stats`
 * :func:`archive_attention` (scheduler-only; never called by the CLI)
-
-Behavior is preserved verbatim from the pre-extraction implementation - same
-month enumeration, same suffix rules, same ``INSERT ... SELECT`` +
-``DELETE`` transaction boundary per month, same log strings, same return
-value (approximate row count moved).  ``migrate_sc_archive.py`` continues to
-call exactly the first three functions via ``gift.py`` compat re-exports.
 """
 
 from __future__ import annotations
@@ -27,6 +21,7 @@ from . import runtime_state
 from .danmaku_metrics import COLUMNS
 from .database import Session, engine, ensure_nullable_daily_attention
 from .repositories.history import notify_history_change
+from .repositories.super_chat import SC_COLUMNS, SC_SAME_ROW
 from .repositories.tables import (
     ensure_attention_archive_table,
     ensure_live_session_15m_stats_archive_table,
@@ -67,7 +62,7 @@ def archive_super_chat_log(target_month: str | None = None) -> int:
     """
     将 super_chat_log 中历史月份数据迁移到归档表。
     - target_month: 指定归档月份（YYYYMM）；None 表示归档所有早于当前月的数据
-    返回迁移的记录数（预估）。
+    返回已在归档表核实后从主表移除的记录数。
     """
     current_month = month_str()
     start_current, _ = month_range(current_month)
@@ -114,37 +109,39 @@ def archive_super_chat_log(target_month: str | None = None) -> int:
         start_dt = datetime.datetime.combine(start_date, datetime.time.min)
         end_dt = datetime.datetime.combine(end_date, datetime.time.min)
         table_name = ensure_sc_archive_table(month_code)
+        bounds = {"start": start_dt, "end": end_dt}
         try:
             with engine.begin() as conn:
-                count = conn.execute(
-                    text(
-                        "SELECT COUNT(1) FROM `super_chat_log` "
-                        "WHERE send_time >= :start AND send_time < :end"
-                    ),
-                    {"start": start_dt, "end": end_dt},
-                ).scalar()
-                if not count:
-                    continue
                 conn.execute(
                     text(
-                        f"INSERT IGNORE INTO `{table_name}` "
-                        "(id, room_id, uname, uid, send_time, price, message) "
-                        "SELECT id, room_id, uname, uid, send_time, price, message "
-                        "FROM `super_chat_log` "
-                        "WHERE send_time >= :start AND send_time < :end"
+                        f"INSERT INTO `{table_name}` ({SC_COLUMNS}) "
+                        f"SELECT {SC_COLUMNS} FROM super_chat_log "
+                        "WHERE send_time >= :start AND send_time < :end "
+                        f"ON DUPLICATE KEY UPDATE id = `{table_name}`.id"
                     ),
-                    {"start": start_dt, "end": end_dt},
+                    bounds,
                 )
-                conn.execute(
+                removed = conn.execute(
                     text(
-                        "DELETE FROM `super_chat_log` "
-                        "WHERE send_time >= :start AND send_time < :end"
+                        f"DELETE h FROM super_chat_log h JOIN `{table_name}` a ON {SC_SAME_ROW} "
+                        "WHERE h.send_time >= :start AND h.send_time < :end"
                     ),
-                    {"start": start_dt, "end": end_dt},
-                )
-                moved_total += int(count or 0)
-            notify_history_change(month_code)
-            logger.info(f"[SuperChatLog] 已归档 {month_code}，记录数 ~{count}")
+                    bounds,
+                ).rowcount
+                conflicts = conn.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM super_chat_log h JOIN `{table_name}` a ON h.id = a.id "
+                        "WHERE h.send_time >= :start AND h.send_time < :end "
+                        f"AND NOT ({SC_SAME_ROW})"
+                    ),
+                    bounds,
+                ).scalar_one()
+            moved_total += removed
+            if removed:
+                notify_history_change(month_code)
+                logger.info("[SuperChatLog] 已归档 %s，已核实并移出主表 %d 条", month_code, removed)
+            if conflicts:
+                logger.warning("[SuperChatLog] 归档 %s 有 %d 条 ID 冲突，两边明细均已保留", month_code, conflicts)
         except SQLAlchemyError as e:
             logger.error(f"[SuperChatLog] 归档失败 {month_code}: {e}")
     return moved_total

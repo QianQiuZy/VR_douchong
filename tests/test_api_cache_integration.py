@@ -841,6 +841,80 @@ def test_real_db2_history_changes_skip_unchanged_months_and_keep_concurrent_writ
             connection.execute(text(f"DROP TABLE IF EXISTS `{archive}`"))
 
 
+def test_sc_archive_preserves_collisions_and_history_across_retries(services, monkeypatch, caplog):
+    from sqlalchemy import event
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from conftest import _ORIG_INSPECT
+    from app import archive_service
+    from app.repositories import super_chat, tables
+
+    store, engine, Session, _ = services
+    monkeypatch.setattr(archive_service, "engine", engine)
+    monkeypatch.setattr(archive_service, "Session", Session)
+    monkeypatch.setattr(super_chat, "Session", Session)
+    monkeypatch.setattr(tables, "engine", engine)
+    monkeypatch.setattr(tables, "inspect", _ORIG_INSPECT)
+    month = "200103"
+    archive = tables.sc_log_table_name(month)
+    when = datetime.datetime(2001, 3, 2)
+    room = 111111
+    fields = dict(room_id=room, uid=7, uname="Alice", price=30, send_time=when)
+    cache = ApiCache(store)
+    try:
+        # Late writes allocate their own IDs in the monthly table.
+        for message in ("CAFÉ", "same", "name"):
+            SuperChatLog.log_sc(room, "Alice", 7, 30, message, when)
+        with Session.begin() as session:
+            accented, same, name = session.scalars(text(f"SELECT id FROM `{archive}` ORDER BY id")).all()
+            session.add_all([
+                SuperChatLog(id=accented, **fields, message="cafe"),
+                SuperChatLog(id=same, **fields, message="same"),
+                SuperChatLog(id=name, **(fields | {"uname": "Alice "}), message="name"),
+                SuperChatLog(id=1000, **fields, message="same"),
+            ])
+
+        path = f"/gift/sc?room_id={room}&month={month}"
+        with TestClient(api_app.app) as direct:
+            response = direct.get(path)
+        assert response.status_code == 200
+        expected = response.json()
+        assert [(row["uname"], row["message"]) for row in expected["list"]] == [
+            ("Alice", "CAFÉ"), ("Alice", "cafe"), ("Alice", "same"),
+            ("Alice", "name"), ("Alice ", "name"), ("Alice", "same"),
+        ]
+
+        def fail_delete(_conn, _cursor, statement, _params, _ctx, _many):
+            if statement.startswith("DELETE h FROM super_chat_log"):
+                raise SQLAlchemyError("synthetic copy/delete interruption")
+
+        event.listen(engine, "before_cursor_execute", fail_delete)
+        try:
+            assert archive_service.archive_super_chat_log(month) == 0
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_delete)
+        with Session() as session:
+            assert session.get(SuperChatLog, 1000) is not None
+            assert session.scalar(text(f"SELECT COUNT(*) FROM `{archive}`")) == 3
+
+        # One new copy and one verified existing copy can be removed. Both
+        # conflicts retain their originals even after the next startup sweep.
+        assert archive_service.archive_super_chat_log(month) == 2
+        assert archive_service.archive_super_chat_log() == 0
+        assert "2 条 ID 冲突" in caplog.text
+        with Session() as session:
+            assert set(session.scalars(text("SELECT id FROM super_chat_log"))) == {10, accented, name}
+            assert set(session.scalars(text(f"SELECT id FROM `{archive}`"))) == {accented, same, name, 1000}
+        with TestClient(api_app.app) as direct:
+            assert direct.get(path).json() == expected
+        cache.prewarm()
+        assert json.loads(gzip.decompress(store.read(month, "/gift/sc", room))) == expected
+    finally:
+        cache.reader.close()
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS `{archive}`"))
+
+
 def test_real_entry_writes_archive_rollback_late_duplicates_and_cached_queries(services, monkeypatch):
     from sqlalchemy import event
     from sqlalchemy.exc import SQLAlchemyError

@@ -6,9 +6,30 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..database import Session
 from .history import notify_history_change
-from .tables import ensure_sc_archive_table, is_current_month, month_str
+from .tables import ensure_sc_archive_table, is_current_month, month_str, sc_log_table_name
 
 logger = logging.getLogger(__name__)
+
+
+SC_COLUMNS = "id, room_id, uname, uid, send_time, price, message"
+# MySQL text collations can equate distinct messages (case, accents, trailing spaces).
+SC_SAME_ROW = (
+    "h.id = a.id AND h.room_id <=> a.room_id AND h.uid <=> a.uid "
+    "AND h.send_time <=> a.send_time AND h.price <=> a.price "
+    "AND CAST(h.uname AS BINARY) <=> CAST(a.uname AS BINARY) "
+    "AND CAST(h.message AS BINARY) <=> CAST(a.message AS BINARY)"
+)
+
+
+def sc_history_select(month: str, predicate: str) -> str:
+    """Both sources for a validated month. Only an exact cross-table copy is redundant."""
+    archive = sc_log_table_name(month)
+    return (
+        f"SELECT {SC_COLUMNS}, 0 AS sc_source FROM `{archive}` WHERE {predicate} "
+        f"UNION ALL SELECT {SC_COLUMNS}, 1 AS sc_source FROM super_chat_log h WHERE {predicate} "
+        f"AND NOT EXISTS (SELECT 1 FROM `{archive}` a WHERE {SC_SAME_ROW}) "
+        "ORDER BY send_time, id, sc_source"
+    )
 
 
 def log_super_chat(

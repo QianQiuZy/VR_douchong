@@ -478,11 +478,12 @@ def test_ambiguous_rooms_do_not_block_siblings_or_admit_events(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_unavailable_status_at_startup_allows_websocket_connection(monkeypatch):
+def test_startup_retries_unavailable_status_before_connecting(monkeypatch):
     from types import SimpleNamespace
 
-    class BadBatch:
+    class RetriedBatch:
         status = 200
+        calls = 0
 
         async def __aenter__(self):
             return self
@@ -491,12 +492,16 @@ def test_unavailable_status_at_startup_allows_websocket_connection(monkeypatch):
             pass
 
         async def json(self, **kwargs):
-            return {"code": 0, "data": []}
+            RetriedBatch.calls += 1
+            if RetriedBatch.calls <= 2:
+                return {"code": 0, "data": []}
+            return {"code": 0, "data": {"1": {"live_status": 0}}}
 
     async def scenario():
         started = asyncio.Event()
         async def start(room):
             assert room == 10
+            assert runtime_state.LAST_STATUS[room] == 0
             runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(wait_connected=asyncio.Event().wait)
             started.set()
 
@@ -506,7 +511,7 @@ def test_unavailable_status_at_startup_allows_websocket_connection(monkeypatch):
         monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [10])
         monkeypatch.setattr(runtime_state, "ROOM_UIDS", {10: 1})
         monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {})
-        monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=lambda *a, **kw: BadBatch()))
+        monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=lambda *a, **kw: RetriedBatch()))
         monkeypatch.setattr(monitoring_jobs, "start_client", start)
         monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", tick)
         with anyio.fail_after(2):

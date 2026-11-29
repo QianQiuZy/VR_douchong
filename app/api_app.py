@@ -78,6 +78,7 @@ from .models import (
     RoomStatsMonthly,
     SuperChatLog,
 )
+from .repositories.super_chat import sc_history_select
 from .repositories.tables import (
     ReportTableMetadata,
     attention_table_name,
@@ -1495,76 +1496,37 @@ def get_sc_logs(request: Request, _: None = Depends(report_admission)):
 
     session_factory = _resolved_session_factory()
     session = session_factory()
-    is_current = is_current_month(month_code)
-    metadata = _report_table_metadata(session)
     try:
-        out = []
-        if is_current:
-            rows = (
-                session.query(SuperChatLog)
-                .filter(
-                    SuperChatLog.room_id == room_id,
-                    SuperChatLog.send_time >= start_dt,
-                    SuperChatLog.send_time < end_dt,
-                )
-                .order_by(SuperChatLog.send_time.asc())
-                .all()
+        # Read hot rows before checking for a new archive. A concurrent copy/delete
+        # then leaves the rows visible in this snapshot or in the merged query.
+        rows = (
+            session.query(SuperChatLog)
+            .filter(
+                SuperChatLog.room_id == room_id,
+                SuperChatLog.send_time >= start_dt,
+                SuperChatLog.send_time < end_dt,
             )
-            for r in rows:
-                out.append(
-                    {
-                        "send_time": r.send_time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "uname": r.uname,
-                        "uid": r.uid,
-                        "price": r.price,
-                        "message": r.message,
-                    }
-                )
-        else:
-            table_name = sc_log_table_name(month_code)
-            if metadata.has_table(table_name):
-                rows = session.execute(
-                    text(
-                        f"SELECT send_time, uname, uid, price, message "
-                        f"FROM `{table_name}` "
-                        "WHERE room_id = :room_id "
-                        "AND send_time >= :start_dt AND send_time < :end_dt "
-                        "ORDER BY send_time ASC"
-                    ),
-                    {"room_id": room_id, "start_dt": start_dt, "end_dt": end_dt},
-                ).fetchall()
-                for row in rows:
-                    send_time = row[0]
-                    out.append(
-                        {
-                            "send_time": send_time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "uname": row[1],
-                            "uid": row[2],
-                            "price": row[3],
-                            "message": row[4],
-                        }
-                    )
-            else:
-                rows = (
-                    session.query(SuperChatLog)
-                    .filter(
-                        SuperChatLog.room_id == room_id,
-                        SuperChatLog.send_time >= start_dt,
-                        SuperChatLog.send_time < end_dt,
-                    )
-                    .order_by(SuperChatLog.send_time.asc())
-                    .all()
-                )
-                for r in rows:
-                    out.append(
-                        {
-                            "send_time": r.send_time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "uname": r.uname,
-                            "uid": r.uid,
-                            "price": r.price,
-                            "message": r.message,
-                        }
-                    )
+            .order_by(SuperChatLog.send_time, SuperChatLog.id)
+            .all()
+        )
+        if not is_current_month(month_code) and _report_table_metadata(session).has_table(
+            sc_log_table_name(month_code)
+        ):
+            predicate = "room_id = :room_id AND send_time >= :start AND send_time < :end"
+            rows = session.execute(
+                text(sc_history_select(month_code, predicate)),
+                {"room_id": room_id, "start": start_dt, "end": end_dt},
+            ).all()
+        out = [
+            {
+                "send_time": row.send_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "uname": row.uname,
+                "uid": row.uid,
+                "price": row.price,
+                "message": row.message,
+            }
+            for row in rows
+        ]
 
         return JSONResponse(
             {

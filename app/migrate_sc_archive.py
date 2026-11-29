@@ -33,7 +33,7 @@ def main() -> None:
     moved_live_session = archive_live_session(target_month)
     moved_room_live = archive_room_live_stats(target_month)
     logger.info(
-        "[migrate_sc_archive] 归档完成，SC ~%s，LiveSession ~%s，RoomLiveStats ~%s",
+        "[migrate_sc_archive] 归档完成，SC 已核实移出 %s 条，LiveSession ~%s，RoomLiveStats ~%s",
         moved_sc,
         moved_live_session,
         moved_room_live,
