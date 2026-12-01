@@ -142,6 +142,7 @@ def ensure_runtime_schema() -> None:
             "whale_calculated_at": "DATETIME NULL",
         },
         "room_live_stats": {
+            "invalid_live_seconds": "INT NOT NULL DEFAULT 0",
             "gift": "DECIMAL(20,1) NOT NULL DEFAULT 0",
             "guard": "DECIMAL(20,0) NOT NULL DEFAULT 0",
             "super_chat": "DECIMAL(20,0) NOT NULL DEFAULT 0",

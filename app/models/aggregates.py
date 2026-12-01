@@ -116,6 +116,7 @@ class RoomLiveStats(Base):
     room_id = Column(Integer, nullable=False)
     date = Column(Date, nullable=False)
     duration = Column(Integer, default=0, nullable=False)
+    invalid_live_seconds = Column(Integer, default=0, server_default="0", nullable=False)
     gift = Column(Numeric(20, 1), default=0, nullable=False)
     guard = Column(Numeric(20, 0), default=0, nullable=False)
     super_chat = Column(Numeric(20, 0), default=0, nullable=False)

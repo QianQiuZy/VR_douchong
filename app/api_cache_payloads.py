@@ -25,7 +25,7 @@ def daily_aggregates(rows: list[dict]) -> dict[int, tuple[int, int, int]]:
         duration, days, steel = result.get(rid, (0, 0, 0))
         seconds = int(row.get("duration") or 0)
         result[rid] = (
-            duration + seconds,
+            duration + seconds + int(row.get("invalid_live_seconds") or 0),
             days + int(seconds >= 7200),
             steel + int(row.get("steel_coin_count") or 0),
         )

@@ -282,6 +282,7 @@ class TestSchemaTablesAndColumns:
             "room_id",
             "date",
             "duration",
+            "invalid_live_seconds",
             "gift",
             "guard",
             "super_chat",
@@ -294,7 +295,7 @@ class TestSchemaTablesAndColumns:
             assert columns[metric]["type"] == Numeric.__name__
             assert (table.c[metric].type.precision, table.c[metric].type.scale) == (20, scale)
             assert columns[metric]["default"] == 0
-        for metric in ("payer_count", "steel_coin_count"):
+        for metric in ("payer_count", "steel_coin_count", "invalid_live_seconds"):
             assert columns[metric]["type"] == Integer.__name__
             assert columns[metric]["default"] == 0
         assert {"room_id", "date"} == {c.name for c in table.primary_key.columns}

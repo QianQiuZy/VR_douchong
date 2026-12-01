@@ -60,7 +60,9 @@ def test_restart_leaves_existing_hot_and_archive_types_unchanged(monkeypatch, al
     database.ensure_runtime_schema()
 
     # Then existing monetary columns are never touched at startup
-    assert statements == []
+    assert statements == [
+        f"ALTER TABLE `{name}` ADD COLUMN `invalid_live_seconds` INT NOT NULL DEFAULT 0" for name in names
+    ]
 
 
 def test_restart_does_not_attempt_to_convert_float_columns(monkeypatch):
@@ -71,7 +73,7 @@ def test_restart_does_not_attempt_to_convert_float_columns(monkeypatch):
 
         def get_columns(self, _name):
             return [{"name": name, "type": FLOAT()} for name in ("gift", "guard", "super_chat")] + [
-                {"name": name, "type": Integer()} for name in ("payer_count", "steel_coin_count")
+                {"name": name, "type": Integer()} for name in ("payer_count", "steel_coin_count", "invalid_live_seconds")
             ]
 
     class Connection:
@@ -101,7 +103,7 @@ def test_restart_does_not_read_or_truncate_existing_gifts(monkeypatch):
 
         def get_columns(self, _name):
             return [{"name": name, "type": FLOAT()} for name in ("gift", "guard", "super_chat")] + [
-                {"name": name, "type": Integer()} for name in ("payer_count", "steel_coin_count")
+                {"name": name, "type": Integer()} for name in ("payer_count", "steel_coin_count", "invalid_live_seconds")
             ]
 
     class Connection:

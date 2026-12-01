@@ -84,7 +84,8 @@ def start_session(model, room_id: int, start_dt: datetime.datetime, title: str) 
             danmaku_status="collecting",
             title=title or "",
             month=month_str(start_dt),
-            duration_ledger=json.dumps({"days": {}, "segment_days": {}, "segment_start": start_dt.isoformat()}),
+            duration_ledger=json.dumps({"days": {}, "segment_days": {}, "segment_start": start_dt.isoformat(),
+                                        "resumed_after_violation": False}),
         )
         session.add(row)
         changed_month = getattr(row, "month", None)

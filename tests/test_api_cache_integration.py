@@ -108,7 +108,8 @@ def services(monkeypatch):
                 RoomLiveStats(
                     room_id=111111,
                     date=start_date,
-                    duration=7200,
+                    duration=3600,
+                    invalid_live_seconds=10800,
                     gift=12.5,
                     steel_coin_count=3,
                 ),
@@ -206,6 +207,8 @@ def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
     with TestClient(app, client=("203.0.113.1", 123)) as client:
         cached = [client.get(path).json() for path in paths]
     assert cached == original
+    room = next(row for row in cached[0] if row["room_id"] == 111111)
+    assert (room["live_duration"], room["effective_days"]) == ("04:00:00", 0)
     assert len(statements) == before
     assert (
         max(
@@ -266,7 +269,7 @@ def test_real_annual_cache_totals_and_history_changes_add_no_http_sql(services, 
         session.add_all([
             RoomStatsMonthly(room_id=111111, month="200101", gift=10.1, danmaku_count=10),
             RoomStatsMonthly(room_id=111111, month="200102", gift=20.2, danmaku_count=20),
-            RoomLiveStats(room_id=111111, date=datetime.date(2001, 1, 1), duration=7200),
+            RoomLiveStats(room_id=111111, date=datetime.date(2001, 1, 1), duration=3600, invalid_live_seconds=7200),
             RoomLiveStats(room_id=111111, date=datetime.date(2001, 2, 1), duration=10800),
         ])
     statements = []
@@ -299,8 +302,8 @@ def test_real_annual_cache_totals_and_history_changes_add_no_http_sql(services, 
             result = client.get("/gift/by_month?year=2001")
             assert result.status_code == 200
             row = next(row for row in result.json() if row["room_id"] == 111111)
-            assert row["gift"] == 30.3 and row["live_duration"] == "05:00:00"
-            assert row["effective_days"] == 2 and row["danmaku"]["total"] == 30
+            assert row["gift"] == 30.3 and row["live_duration"] == "06:00:00"
+            assert row["effective_days"] == 1 and row["danmaku"]["total"] == 30
             assert row["payer_count"] is row["whale_dependency"] is row["steel_coin_count"] is None
             assert row["year"] == "2001" and "month" not in row
             assert len(statements) == before
@@ -1546,3 +1549,63 @@ def test_danmaku_handoff_survives_lost_redis_and_sql_acknowledgments(services, m
     for scope in (f"session:{sid}", f"month:200402:{rid}"):
         assert dm.ranks.zscore(f"{dm.PREFIX}:rank:{scope}", "11") == 2
         assert dm.ranks.zscore(f"{dm.PREFIX}:rank:{scope}", "22") == 1
+
+
+def test_duration_backfill_preview_archive_and_replay(services, monkeypatch):
+    from conftest import _ORIG_INSPECT
+    from app import archive_service
+    from app.backfill import backfill_live_duration as repair
+    from app.repositories import live_stats, tables
+
+    store, engine, Session, _ = services
+    for module in (repair, archive_service, tables, live_stats):
+        monkeypatch.setattr(module, "engine", engine)
+        monkeypatch.setattr(module, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(repair, "Session", Session)
+    monkeypatch.setattr(archive_service, "Session", Session)
+    monkeypatch.setattr(repair, "CacheStore", lambda: store)
+    monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
+
+    start = datetime.datetime(1999, 12, 31, 22)
+    resumed = datetime.datetime(2000, 1, 1, 0, 1)
+    end = resumed + datetime.timedelta(hours=2)
+    day = {"2000-01-01": {"room_live_stats": 7200}}
+    ledger = {"days": day, "segment_days": day, "segment_start": resumed.isoformat()}
+    with Session.begin() as session:
+        session.add_all([
+            LiveSession(id=12, room_id=111111, month="199912", start_time=start, end_time=end,
+                        duration_valid=1, duration_ledger=json.dumps(ledger)),
+            RoomLiveStats(room_id=111111, date=resumed.date(), duration=7200, gift=31),
+        ])
+
+    try:
+        # Hot and archive hold the same closed ID during a legacy repair.
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE live_session_199912 LIKE live_session"))
+            conn.execute(text("INSERT INTO live_session_199912 SELECT * FROM live_session WHERE id=12"))
+        messages = []
+        repair.backfill(emit=messages.append)
+        assert any("1 场，时长差额 +7260 秒" in line for line in messages)
+        with engine.connect() as conn:
+            assert not _ORIG_INSPECT(conn).has_table("room_live_stats_199912")
+            assert conn.scalar(text("SELECT invalid_live_seconds FROM room_live_stats WHERE date='2000-01-01'")) == 0
+
+        for expected in ("+7260", "+0"):
+            messages.clear()
+            repair.backfill(apply=True, emit=messages.append)
+            assert f"时长差额 {expected} 秒" in messages[-1]
+            if expected == "+7260":
+                assert archive_service.archive_live_session("199912") == 1
+                assert archive_service.archive_room_live_stats("199912") == 1
+                assert archive_service.archive_room_live_stats("200001") == 1
+        assert {b"199912", b"200001"} <= store.client.smembers(store.key("dirty-months"))
+        with Session() as session:
+            assert RoomLiveStats.month_aggregate_for_month(111111, "199912", session=session) == (7200, 0)
+            assert RoomLiveStats.month_aggregate_for_month([111111], "200001", session=session) == {111111: (7260, 1)}
+            assert session.scalar(text("SELECT gift FROM room_live_stats_200001")) == 31
+            assert session.scalar(text("SELECT duration FROM room_live_stats_199912")) == 0
+    finally:
+        with engine.begin() as conn:
+            for name in ("live_session_199912", "live_session_15m_stats_199912",
+                         "room_live_stats_199912", "room_live_stats_200001"):
+                conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))

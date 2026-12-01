@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import json
+import logging
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -115,6 +116,33 @@ def poll(monkeypatch, now, status, start=None):
         asyncio.run(monitoring_jobs.monitor_all_rooms_status())
 
 
+def test_start_log_once_per_broadcast_segment(duration_state, monkeypatch, caplog):
+    caplog.set_level("INFO", logger=monitoring_jobs.__name__)
+    start = START.replace(hour=15, minute=34, second=33)
+    observed = start + datetime.timedelta(seconds=3)
+    poll(monkeypatch, observed, 1, start)
+    session_id = runtime_state.CURRENT_SESSIONS[ROOM]
+    poll(monkeypatch, observed + datetime.timedelta(seconds=3), 1, start)
+
+    # A restart attaching to the same live segment must not announce a new start.
+    runtime_state.LAST_STATUS.clear()
+    runtime_state.CURRENT_SESSIONS.clear()
+    runtime_state.STREAM_STARTS.clear()
+    poll(monkeypatch, observed + datetime.timedelta(seconds=6), 1, start)
+
+    ended = start + datetime.timedelta(minutes=10)
+    poll(monkeypatch, ended, 0)
+    resumed = ended + datetime.timedelta(seconds=60)
+    poll(monkeypatch, resumed + datetime.timedelta(seconds=3), 1, resumed)
+    poll(monkeypatch, resumed + datetime.timedelta(seconds=6), 1, resumed)
+    assert runtime_state.CURRENT_SESSIONS[ROOM] == session_id
+    assert [(level, message) for name, level, message in caplog.record_tuples
+            if name == monitoring_jobs.__name__ and "直播间开播" in message] == [
+        (logging.INFO, f"[{ROOM}] 直播间开播，开播时间2026-10-02 15:34:33"),
+        (logging.INFO, f"[{ROOM}] 直播间开播，开播时间2026-10-02 15:45:33"),
+    ]
+
+
 def test_only_status_api_changes_ordinary_broadcast_state(duration_state, monkeypatch):
     import aiohttp
 
@@ -157,7 +185,7 @@ def test_invalid_session_and_quick_new_broadcast(duration_state, monkeypatch, ki
     payload = command(kind, punished)
     dispatch(payload)
     dispatch(payload)
-    assert totals(factory) == (0, 0)
+    assert totals(factory) == (0 if kind == "WARNING" else 10800, 0)
     if kind == "WARNING":
         # WARNING leaves the same broadcast active until a real offline transition.
         assert runtime_state.LAST_STATUS[ROOM] == 1
@@ -183,7 +211,7 @@ def test_invalid_session_and_quick_new_broadcast(duration_state, monkeypatch, ki
     end = restarted + datetime.timedelta(hours=2)
     poll(monkeypatch, end, 0)
     poll(monkeypatch, end + datetime.timedelta(seconds=181), 0)
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (int((end - START).total_seconds()), 1)
     with factory() as session:
         assert session.get(LiveSession, new_session).duration_valid == 1
 
@@ -205,10 +233,10 @@ def test_warning_in_resumed_broadcast_preserves_previous_healthy_segments(durati
     resumed = interrupted + datetime.timedelta(seconds=30)
     assert room_lifecycle.resume_interrupted_session(ROOM, resumed, resumed) == unhealthy
     dispatch(command(kind, resumed + datetime.timedelta(hours=1)))
-    assert totals(factory) == (10800, 1)
+    assert totals(factory) == (10800 if kind == "WARNING" else 14400, 1)
     if kind == "WARNING":
         room_lifecycle.defer_live_session_finish(ROOM, resumed + datetime.timedelta(hours=2), dependencies)
-    assert totals(factory) == (10800, 1)
+    assert totals(factory) == (18000 if kind == "WARNING" else 14400, 1)
     with factory() as session:
         assert session.get(LiveSession, healthy).duration_valid == 1
         ledger = json.loads(session.get(LiveSession, unhealthy).duration_ledger)
@@ -228,7 +256,7 @@ def test_warning_validity_survives_process_state_loss(duration_state):
     assert start_live() == session_id
     assert runtime_state.INVALID_DURATION_SESSIONS[ROOM] == session_id
     room_lifecycle.defer_live_session_finish(ROOM, START + datetime.timedelta(hours=4), dependencies)
-    assert totals(factory) == (0, 0)
+    assert totals(factory) == (14400, 0)
     assert ROOM in runtime_state.PENDING_SESSION_ENDS
 
 
@@ -244,7 +272,7 @@ def test_segment_ledger_survives_recovery_and_prevents_recounting(duration_state
     # A delayed warning sent before offline revokes the recovered segment once.
     dispatch(command("WARNING", ended - datetime.timedelta(seconds=30)))
     dispatch(command("WARNING", ended - datetime.timedelta(seconds=30)))
-    assert totals(factory) == (0, 0)
+    assert totals(factory) == (7200, 0)
 
 
 @pytest.mark.parametrize("kind", ["CUT_OFF", "ROOM_LOCK"])
@@ -256,7 +284,7 @@ def test_stale_live_poll_after_forced_offline_cannot_start_valid_session(duratio
     poll(monkeypatch, ended + datetime.timedelta(seconds=61), 1, START)
     assert ROOM in runtime_state.CURRENT_SESSIONS
     assert runtime_state.LAST_STATUS[ROOM] == 0
-    assert totals(factory) == (0, 0)
+    assert totals(factory) == (7200, 0)
     with factory() as session:
         assert session.query(LiveSession).count() == 1
 
@@ -286,8 +314,9 @@ def test_cross_month_revocation_from_hot_or_archived_days(duration_state, monkey
     dispatch(command("WARNING", midnight + datetime.timedelta(hours=4)))
     with factory() as session:
         assert all(row.duration == 0 for row in session.query(RoomLiveStats).all())
-        assert all(row[0] == 0 for row in session.execute(table.select().with_only_columns(table.c.duration)))
-    assert totals(factory) == (0, 0)
+        september = session.execute(table.select()).one()
+        assert (september.duration, september.invalid_live_seconds) == (0, 10800)
+    assert totals(factory) == (10800, 0)
     assert "202609" in dirty_months
 
 
@@ -319,7 +348,7 @@ def test_warning_in_grace_uses_server_time_to_identify_active_broadcast(duration
     room_lifecycle.defer_live_session_finish(ROOM, ended, dependencies)
     sent = ended + datetime.timedelta(seconds=-1 if sent_before_end else 1)
     dispatch(command("WARNING", sent))
-    assert totals(factory) == ((0, 0) if sent_before_end else (7200, 1))
+    assert totals(factory) == (7200, 0 if sent_before_end else 1)
     with factory() as session:
         assert session.get(LiveSession, session_id).duration_valid == (0 if sent_before_end else 1)
     assert ROOM in runtime_state.PENDING_SESSION_ENDS
@@ -378,7 +407,7 @@ def test_duration_revocation_is_atomic_on_write_failure(duration_state):
             "2026-10-02": {"room_live_stats": 7200}
         }
     LiveSession.invalidate_duration(session_id)
-    assert totals(factory) == (0, 0)
+    assert totals(factory) == (7200, 0)
 
 
 def test_failed_warning_in_grace_is_retried_when_start_cache_is_empty(duration_state):
@@ -399,7 +428,7 @@ def test_failed_warning_in_grace_is_retried_when_start_cache_is_empty(duration_s
         event.remove(engine, "before_cursor_execute", fail_update)
     assert ROOM not in runtime_state.STREAM_STARTS
     room_lifecycle.finish_expired_live_sessions(ended + datetime.timedelta(seconds=181), dependencies)
-    assert totals(factory) == (0, 0)
+    assert totals(factory) == (7200, 0)
     assert ROOM not in runtime_state.CURRENT_SESSIONS
 
 
@@ -417,7 +446,7 @@ def test_warning_at_2030_offline_at_2100_resume_at_2101_keeps_session_id(duratio
     end = resumed + datetime.timedelta(hours=2)
     poll(monkeypatch, end, 0)
     poll(monkeypatch, end + datetime.timedelta(seconds=181), 0)
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (10860, 1)
     with factory() as session:
         row = session.get(LiveSession, session_id)
         assert session.query(LiveSession).count() == 1
@@ -447,7 +476,7 @@ def test_punished_broadcast_honors_inclusive_grace_boundary(duration_state, monk
     end = restarted + datetime.timedelta(hours=2)
     poll(monkeypatch, end, 0)
     poll(monkeypatch, end + datetime.timedelta(seconds=181), 0)
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (10800 + (180 if gap == 180 else 0), 1)
 
 
 @pytest.mark.parametrize("kind", ["WARNING", "CUT_OFF", "ROOM_LOCK"])
@@ -468,7 +497,7 @@ def test_grace_resume_after_restart_restores_segment_validity(duration_state, mo
     end = restarted + datetime.timedelta(hours=2)
     poll(monkeypatch, end, 0)
     poll(monkeypatch, end + datetime.timedelta(seconds=181), 0)
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (14461, 1)
     with factory() as session:
         assert session.query(LiveSession).count() == 1
 
@@ -488,11 +517,11 @@ def test_second_warning_revokes_only_its_own_segment_in_same_id(duration_state, 
     poll(monkeypatch, resumed, 1)
     stopped = resumed + datetime.timedelta(hours=1)
     poll(monkeypatch, stopped, 0)
-    assert totals(factory) == (10800, 1)
+    assert totals(factory) == (14460, 1)
     # This is a delayed warning from the just-ended third segment.
     dispatch(command("WARNING", stopped - datetime.timedelta(seconds=1)))
     dispatch(command("WARNING", stopped - datetime.timedelta(seconds=1)))
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (14460, 1)
     poll(monkeypatch, stopped + datetime.timedelta(seconds=181), 0)
     with factory() as session:
         assert session.query(LiveSession).count() == 1
@@ -559,7 +588,7 @@ def test_late_old_event_cannot_revoke_resumed_segment_after_state_loss(duration_
     end = resumed + datetime.timedelta(hours=2)
     poll(monkeypatch, end, 0)
     poll(monkeypatch, end + datetime.timedelta(seconds=181), 0)
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (10830, 1)
     with factory() as session:
         assert session.query(LiveSession).count() == 1
         assert session.get(LiveSession, session_id).duration_valid == 1
@@ -580,7 +609,7 @@ def test_legacy_ledger_without_segment_keys_can_resume_without_recounting(durati
     stopped = resumed + datetime.timedelta(hours=2)
     poll(monkeypatch, stopped, 0)
     poll(monkeypatch, stopped + datetime.timedelta(seconds=181), 0)
-    assert totals(factory) == (7200, 1)
+    assert totals(factory) == (14400, 1)
 
 
 @pytest.mark.parametrize("gap", [180, 181, 7200])
@@ -776,3 +805,56 @@ def test_missing_start_during_grace_waits_for_confirmed_reopen(duration_state, m
         asyncio.run(monitoring_jobs.monitor_all_rooms_status())
     assert runtime_state.event_session(ROOM) == sid
     assert runtime_state.STREAM_STARTS[ROOM] == reopened
+
+
+def test_legacy_mixed_segments_need_prior_violation_evidence(duration_state, monkeypatch, tmp_path):
+    from conftest import _ORIG_INSPECT
+    from app.backfill import backfill_live_duration as repair
+
+    factory, _, engine = duration_state
+    monkeypatch.setattr(repair, "Session", factory)
+    monkeypatch.setattr(repair, "engine", engine)
+    monkeypatch.setattr(repair, "inspect", _ORIG_INSPECT)
+    stamp = START.date().isoformat()
+    sid = start_live()
+    resumed = START + datetime.timedelta(hours=2, minutes=1)
+    end = resumed + datetime.timedelta(hours=1)
+    with factory.begin() as session:
+        row = session.get(LiveSession, sid)
+        row.end_time = end
+        row.duration_ledger = json.dumps({
+            "days": {stamp: {"room_live_stats": 7200}},
+            "segment_days": {stamp: {"room_live_stats": 3600}}, "segment_start": resumed.isoformat(),
+        })
+        session.add(RoomLiveStats(room_id=ROOM, date=START.date(), duration=7200))
+    messages = []
+    repair.backfill(apply=True, emit=messages.append)
+    assert totals(factory) == (7200, 1)
+    assert "待核对 1 场" in messages[-1]
+    log = tmp_path / "events.log"
+    log.write_text(
+        f"{START} - INFO - [LiveWarning] broadcast duration invalid room_id={ROOM + 1} session_id={sid}\n"
+        f"{end} - INFO - [CutOff] offline with grace room_id={ROOM} session_id={sid} end_time={end}\n",
+        encoding="utf-8",
+    )
+    repair.backfill(apply=True, event_times=repair.read_event_times([log]), emit=messages.append)
+    assert totals(factory) == (7200, 1)
+    with log.open("a", encoding="utf-8") as file:
+        file.write(f"{START} - INFO - [LiveWarning] broadcast duration invalid room_id={ROOM} session_id={sid}\n")
+    repair.backfill(apply=True, event_times=repair.read_event_times([log]), emit=messages.append)
+    assert totals(factory) == (10860, 1)
+    repair.backfill(apply=True, emit=messages.append)
+    assert "0 场，时长差额 +0 秒，待核对 0 场" in messages[-1]
+    assert totals(factory) == (10860, 1)
+
+
+def test_earlier_forced_end_corrects_only_actual_seconds(duration_state):
+    factory, deps, _ = duration_state
+    start_live()
+    observed_end = START + datetime.timedelta(hours=2)
+    room_lifecycle.defer_live_session_finish(ROOM, observed_end, deps)
+    actual_end = observed_end - datetime.timedelta(seconds=8)
+    for _ in range(2):
+        dispatch(command("CUT_OFF", actual_end))
+    room_lifecycle.finish_expired_live_sessions(observed_end + datetime.timedelta(minutes=4), deps)
+    assert totals(factory) == (7192, 0)

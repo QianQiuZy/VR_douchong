@@ -596,6 +596,9 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             init_concurrency_cache(room_id, session_id, start)
             runtime_state.GUARD_FANS_QUEUE.put_nowait((room_id, session_id, "start"))
             runtime_state.ATTENTION_QUEUE.put_nowait((room_id, session_id, "start", now.date()))
+        if not restored_same:
+            segment_start = runtime_state.STREAM_STARTS[room_id]
+            logger.info("[%s] 直播间开播，开播时间%s", room_id, segment_start.isoformat(sep=" ", timespec="seconds"))
         runtime_state.RECOVERING_ROOMS.discard(room_id)
         runtime_state.LIVE_INFO.setdefault(room_id, {}).update({"live_time": start.strftime("%Y-%m-%d %H:%M:%S"), "title": info.get("title") or ""})
     elif status != 1:

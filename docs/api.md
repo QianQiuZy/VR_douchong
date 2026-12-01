@@ -142,8 +142,8 @@
 | steel_coin_count | int | 当月房间钢镚计数。 |
 | blind_box_count | int | 盲盒数量累计。 |
 | blind_box_profit | float | 盲盒盈亏累计（正负均可能，最小单位 0.1）。 |
-| live_duration | string | 当月直播时长（`HH:MM:SS`）。 |
-| effective_days | int | 当月有效开播天数。 |
+| live_duration | string | 当月实际直播时长（`HH:MM:SS`），含违规片段。违规后同场复播按整场起止时间计算。 |
+| effective_days | int | 当月正常片段累计满 7200 秒的自然日数。 |
 | live_time | string | 当前月直播开始时间（历史月为默认值）。 |
 | title | string | 直播间标题（历史月为空）。 |
 | month | string | 月份（`YYYYMM`）。 |

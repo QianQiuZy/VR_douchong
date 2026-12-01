@@ -5,11 +5,11 @@ import json
 import logging
 from copy import deepcopy
 
-from sqlalchemy import MetaData, select, update
+from sqlalchemy import MetaData, inspect, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..database import Session
-from .tables import ensure_room_live_stats_archive_table, is_current_month, month_str
+from .tables import ensure_room_live_stats_archive_table, is_current_month, month_str, room_live_stats_table_name
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,105 @@ def _adjust_day(session, room_id: int, day: datetime.date, seconds: int, source:
         return source
 
 
+def actual_extra_days(start: datetime.datetime, end: datetime.datetime, valid: bool, ledger: dict) -> dict[str, int]:
+    """Seconds to add to eligible time on each calendar day of this session."""
+    full_span = ledger.get("resumed_after_violation", False)
+    if not full_span:
+        if valid:
+            return {}
+        start = datetime.datetime.fromisoformat(ledger.get("segment_start", start.isoformat()))
+    result = {}
+    while start < end:
+        boundary = min(end, datetime.datetime.combine(start.date() + datetime.timedelta(days=1),
+                                                      datetime.time.min))
+        day = start.date().isoformat()
+        seconds = int((boundary - start).total_seconds())
+        if full_span:
+            seconds -= sum(ledger["days"].get(day, {}).values())
+        if seconds < 0:
+            raise ValueError(f"eligible seconds exceed session span on {day}")
+        if seconds:
+            result[day] = seconds
+        start = boundary
+    return result
+
+
+def extra_day_changes(ledger: dict, desired: dict[str, int]) -> dict[str, int]:
+    previous = ledger.get("actual_extra_days", {})
+    return {day: desired.get(day, 0) - previous.get(day, 0)
+            for day in sorted(previous.keys() | desired.keys())
+            if desired.get(day, 0) != previous.get(day, 0)}
+
+
+def _extra_stats_table(session, room_id, day):
+    """Use the same month table as the report, including a partially archived month."""
+    hot = _stats_table("room_live_stats")
+    month = day.strftime("%Y%m")
+    name = room_live_stats_table_name(month)
+    if is_current_month(month) or not inspect(session.connection()).has_table(name):
+        # Creating an archive for one missing day would hide other hot days.
+        return hot
+    archive = _stats_table(name)
+    key = (hot.c.room_id == room_id) & (hot.c.date == day)
+    pending = session.execute(select(hot).where(key).with_for_update()).mappings().one_or_none()
+    if pending is not None:
+        archived_key = (archive.c.room_id == room_id) & (archive.c.date == day)
+        exists = session.execute(select(archive.c.room_id).where(archived_key).with_for_update()).first()
+        if exists is None:
+            # Move this whole pending day atomically. Its eligible-time ledger
+            # already knows how to follow a contribution from hot to archive.
+            session.execute(archive.insert().values(dict(pending)))
+            session.execute(hot.delete().where(key))
+        elif pending["invalid_live_seconds"]:
+            # Other daily fields follow the usual archive conflict policy.
+            session.execute(update(archive).where(archived_key).values(
+                invalid_live_seconds=archive.c.invalid_live_seconds + pending["invalid_live_seconds"]))
+            session.execute(update(hot).where(key).values(invalid_live_seconds=0))
+    return archive
+
+
+def apply_extra_days(session, room_id: int, changes: dict[str, int]) -> None:
+    for day_string, delta in changes.items():
+        day = datetime.date.fromisoformat(day_string)
+        table = _extra_stats_table(session, room_id, day)
+        condition = (table.c.room_id == room_id) & (table.c.date == day)
+        if delta < 0:
+            condition &= table.c.invalid_live_seconds >= -delta
+        updated = session.execute(update(table).where(condition).values(
+            invalid_live_seconds=table.c.invalid_live_seconds + delta))
+        if not updated.rowcount:
+            if delta < 0:
+                raise ValueError(f"missing credited live duration for room {room_id} on {day_string}")
+            session.execute(table.insert().values(room_id=room_id, date=day, invalid_live_seconds=delta))
+
+
+def previous_violation_status(start: datetime.datetime, ledger: dict) -> bool | None:
+    """A legacy ledger retains only the final segment and all eligible days.
+
+    If earlier segments contributed no time at all, their dropped duration can
+    be identified. Mixed eligible time and unrecorded gaps need log evidence.
+    """
+    if "resumed_after_violation" in ledger:
+        return ledger["resumed_after_violation"]
+    segment = datetime.datetime.fromisoformat(ledger.get("segment_start", start.isoformat()))
+    if segment <= start:
+        return False
+    if "segment_days" not in ledger:
+        return None
+    earlier = (sum(sum(values.values()) for values in ledger["days"].values()) -
+               sum(sum(values.values()) for values in ledger["segment_days"].values()))
+    prefix_seconds = int((segment - start).total_seconds())
+    if earlier == 0:
+        from ..room_lifecycle import LIVE_SESSION_GRACE_SECONDS
+
+        # A zero-length normal observation followed immediately by a grace
+        # resume is otherwise indistinguishable from a short invalid broadcast.
+        return True if prefix_seconds > LIVE_SESSION_GRACE_SECONDS else None
+    if earlier == prefix_seconds:
+        return False
+    return None
+
+
 def account_duration(model, session_id: int, start: datetime.datetime | None = None,
                      end: datetime.datetime | None = None, *, invalidate: bool = False,
                      begin: bool = False, event_time: datetime.datetime | None = None) -> bool:
@@ -69,6 +168,10 @@ def account_duration(model, session_id: int, start: datetime.datetime | None = N
             row = session.query(model).filter_by(id=session_id).with_for_update().one()
             ledger = json.loads(row.duration_ledger or '{"days": {}}')
             days = ledger["days"]
+            if "resumed_after_violation" not in ledger:
+                previous = previous_violation_status(row.start_time, ledger)
+                if previous is not None:
+                    ledger["resumed_after_violation"] = previous
             segment_days = ledger.setdefault("segment_days", deepcopy(days))
             ledger.setdefault("segment_start", row.start_time.isoformat())
             if invalidate and event_time is not None and event_time < datetime.datetime.fromisoformat(ledger["segment_start"]):
@@ -77,6 +180,8 @@ def account_duration(model, session_id: int, start: datetime.datetime | None = N
             if begin:
                 if start is None:
                     raise ValueError("a broadcast segment requires a start time")
+                if not row.duration_valid:
+                    ledger["resumed_after_violation"] = True
                 ledger["segment_start"] = start.isoformat()
                 ledger.pop("segment_end", None)
                 segment_days.clear()
@@ -110,6 +215,13 @@ def account_duration(model, session_id: int, start: datetime.datetime | None = N
                         current = boundary
                 ledger["end"] = max(end, datetime.datetime.fromisoformat(ledger.get("end", end.isoformat()))).isoformat()
                 ledger["segment_end"] = end.isoformat()
+            if ledger.get("segment_end") and (not row.duration_valid or ledger.get("resumed_after_violation")):
+                settled_end = datetime.datetime.fromisoformat(ledger["segment_end"])
+                desired = actual_extra_days(row.start_time, settled_end, row.duration_valid, ledger)
+                changes = extra_day_changes(ledger, desired)
+                apply_extra_days(session, row.room_id, changes)
+                ledger["actual_extra_days"] = desired
+                changed_months.update(day[:7].replace("-", "") for day in changes)
             changed_months.add(row.month)
             row.duration_ledger = json.dumps(ledger)
             session.commit()

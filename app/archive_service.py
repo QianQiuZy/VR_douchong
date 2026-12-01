@@ -506,25 +506,30 @@ def archive_room_live_stats(target_month: str | None = None) -> int:
         table_name = ensure_room_live_stats_archive_table(month_code)
         try:
             with engine.begin() as conn:
-                count = conn.execute(
+                rows = conn.execute(
                     text(
-                        "SELECT COUNT(1) FROM `room_live_stats` "
-                        "WHERE date >= :start AND date < :end"
+                        "SELECT room_id FROM `room_live_stats` "
+                        "WHERE date >= :start AND date < :end FOR UPDATE"
                     ),
                     {"start": start_dt, "end": end_dt},
-                ).scalar()
-                if not count:
+                ).all()
+                if not rows:
                     continue
                 columns = _archive_columns(
                     table_name,
-                    ("room_id", "date", "duration", "gift", "guard", "super_chat", "payer_count", "steel_coin_count"),
+                    ("room_id", "date", "duration", "invalid_live_seconds", "gift", "guard", "super_chat", "payer_count", "steel_coin_count"),
                 )
+                if "invalid_live_seconds" not in columns:
+                    logger.error("[RoomLiveStats] 归档表缺少 invalid_live_seconds，保留主表 month=%s", month_code)
+                    continue
                 quoted_columns = ", ".join(f"`{name}`" for name in columns)
                 conn.execute(
                     text(
-                        f"INSERT IGNORE INTO `{table_name}` ({quoted_columns}) "
-                        f"SELECT {quoted_columns} FROM `room_live_stats` "
-                        "WHERE date >= :start AND date < :end"
+                        f"INSERT INTO `{table_name}` ({quoted_columns}) "
+                        f"SELECT incoming.* FROM (SELECT {quoted_columns} FROM `room_live_stats` "
+                        "WHERE date >= :start AND date < :end) AS incoming "
+                        f"ON DUPLICATE KEY UPDATE invalid_live_seconds = `{table_name}`.invalid_live_seconds "
+                        "+ incoming.invalid_live_seconds"
                     ),
                     {"start": start_dt, "end": end_dt},
                 )
@@ -535,9 +540,9 @@ def archive_room_live_stats(target_month: str | None = None) -> int:
                     ),
                     {"start": start_dt, "end": end_dt},
                 )
-                moved_total += int(count or 0)
+                moved_total += len(rows)
             notify_history_change(month_code)
-            logger.info(f"[RoomLiveStats] 已归档 {month_code}，记录数 ~{count}")
+            logger.info(f"[RoomLiveStats] 已归档 {month_code}，记录数 ~{len(rows)}")
         except SQLAlchemyError as e:
             logger.error(f"[RoomLiveStats] 归档失败 {month_code}: {e}")
     return moved_total

@@ -37,6 +37,7 @@ class _LiveStatsAggregateModel(Protocol):
     room_id: ClassVar[Column[int]]
     date: ClassVar[Column[datetime.date]]
     duration: ClassVar[Column[int]]
+    invalid_live_seconds: ClassVar[Column[int]]
     steel_coin_count: ClassVar[Column[int]]
 
 
@@ -172,10 +173,13 @@ def month_aggregate_for_month(
         if not is_current_month(month) and (
             metadata.has_table(table_name) if metadata else sc_log_table_exists(table_name)
         ):
+            columns = (metadata.column_names(table_name) if metadata else
+                       {col["name"] for col in inspect(engine).get_columns(table_name)})
+            actual = "duration + invalid_live_seconds" if "invalid_live_seconds" in columns else "duration"
             if isinstance(room_id, list):
                 archive_rows = session.execute(
                     text("".join((
-                        "SELECT room_id, COALESCE(SUM(duration), 0), ",
+                        f"SELECT room_id, COALESCE(SUM({actual}), 0), ",
                         "COALESCE(SUM(CASE WHEN duration >= 7200 THEN 1 ELSE 0 END), 0) ",
                         f"FROM `{table_name}` WHERE room_id IN :room_ids ",
                         "AND date >= :start AND date < :end GROUP BY room_id",
@@ -185,7 +189,7 @@ def month_aggregate_for_month(
                 return {row_id: (int(total_sec or 0), int(eff_days or 0)) for row_id, total_sec, eff_days in archive_rows}
             total_sec, eff_days = session.execute(
                 text(
-                    f"SELECT COALESCE(SUM(duration), 0) AS total_sec, "
+                    f"SELECT COALESCE(SUM({actual}), 0) AS total_sec, "
                     "COALESCE(SUM(CASE WHEN duration >= 7200 THEN 1 ELSE 0 END), 0) AS eff_days "
                     f"FROM `{table_name}` WHERE room_id = :room_id AND date >= :start AND date < :end"
                 ).columns(column("total_sec", Integer), column("eff_days", Integer)),
@@ -195,14 +199,14 @@ def month_aggregate_for_month(
         if isinstance(room_id, list):
             current_rows = session.query(
                 model.room_id,
-                type_coerce(func.coalesce(func.sum(model.duration), 0), Integer),
+                type_coerce(func.coalesce(func.sum(model.duration + model.invalid_live_seconds), 0), Integer),
                 type_coerce(func.coalesce(func.sum(case((model.duration >= 7200, 1), else_=0)), 0), Integer),
             ).filter(
                 and_(model.room_id.in_(room_id), model.date >= start, model.date < end)
             ).group_by(model.room_id).all()
             return {row_id: (int(total_sec or 0), int(eff_days or 0)) for row_id, total_sec, eff_days in current_rows}
         total_sec, eff_days = session.query(
-            type_coerce(func.coalesce(func.sum(model.duration), 0), Integer),
+            type_coerce(func.coalesce(func.sum(model.duration + model.invalid_live_seconds), 0), Integer),
             type_coerce(func.coalesce(func.sum(case((model.duration >= 7200, 1), else_=0)), 0), Integer),
         ).filter(and_(model.room_id == room_id, model.date >= start, model.date < end)).one()
         return int(total_sec), int(eff_days)
