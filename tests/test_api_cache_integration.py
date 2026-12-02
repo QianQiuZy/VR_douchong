@@ -1551,6 +1551,47 @@ def test_danmaku_handoff_survives_lost_redis_and_sql_acknowledgments(services, m
         assert dm.ranks.zscore(f"{dm.PREFIX}:rank:{scope}", "22") == 1
 
 
+@pytest.mark.parametrize("archive_first", [True, False], ids=["archive-first", "settle-first"])
+def test_month_end_archive_preserves_earlier_session_duration(services, monkeypatch, archive_first):
+    from conftest import _ORIG_INSPECT
+    from app import archive_service
+    from app.repositories import live_stats, session_duration, tables
+
+    _, engine, Session, midnight = services
+    for module in (archive_service, live_stats, tables):
+        monkeypatch.setattr(module, "engine", engine)
+        monkeypatch.setattr(module, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(session_duration, "Session", Session)
+
+    room_id = 333333
+    start = midnight - datetime.timedelta(minutes=45)
+    end = midnight + datetime.timedelta(minutes=5)
+    month = month_str(start)
+    archive = tables.room_live_stats_table_name(month)
+    with Session.begin() as session:
+        session.add(RoomLiveStats(room_id=room_id, date=start.date(), duration=4500))
+        broadcast = LiveSession(room_id=room_id, month=month, start_time=start)
+        session.add(broadcast)
+        session.flush()
+        session_id = broadcast.id
+
+    try:
+        if archive_first:
+            assert archive_service.archive_room_live_stats(month) == 1
+        LiveSession.record_duration(session_id, start, end)
+        if not archive_first:
+            assert archive_service.archive_room_live_stats(month) == 1
+        assert archive_service.archive_room_live_stats(month) == 0
+
+        with Session() as session:
+            assert session.get(RoomLiveStats, (room_id, start.date())) is None
+            assert RoomLiveStats.month_aggregate_for_month(room_id, month, session=session) == (7200, 1)
+            assert session.get(RoomLiveStats, (room_id, end.date())).duration == 300
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS `{archive}`"))
+
+
 def test_duration_backfill_preview_archive_and_replay(services, monkeypatch):
     from conftest import _ORIG_INSPECT
     from app import archive_service

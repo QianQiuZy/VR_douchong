@@ -28,7 +28,15 @@ from . import (
 from .blivedm.clients.ws_base import InitError
 from .config import ATTENTION_DAILY_ROOM_SLEEP_SECONDS
 from .live_client import AuthenticatedLiveClient
-from .live_startup import LiveIdentityChecks, StartupRooms, reported_start, status_batches
+from .live_startup import (
+    STATUS_BATCH_INTERVAL_SECONDS,
+    STATUS_BATCH_SIZE,
+    LiveIdentityChecks,
+    StartupRooms,
+    reported_start,
+    status_batches,
+    status_room_uids,
+)
 from .metrics_runtime import checkpoint_session, record_concurrency, restore_session, retry_failed_buckets, start_session
 from .models import (
     Attention,
@@ -646,6 +654,7 @@ async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
             awaiting_identity.discard(room)
 
     while True:
+        poll_delay = 3
         if startup is not None and startup.finished:
             startup = None
         if runtime_state.aiohttp_session is not None:
@@ -659,10 +668,13 @@ async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
                 runtime_state.RECOVERING_ROOMS.update(open_rooms)
                 runtime_state.SESSION_ATTRIBUTION_PAUSED.update(open_rooms)
                 inventory_needed = False
-            polled_uids = set(runtime_state.ROOM_UIDS.values()) if startup is not None else set()
+            rooms = status_room_uids()
+            polled_uids = set(rooms.values())
+            if polled_uids:
+                poll_delay = 30 if len(polled_uids) <= STATUS_BATCH_SIZE else STATUS_BATCH_INTERVAL_SECONDS
             awaiting_identity: set[int] = set()
             async with asyncio.TaskGroup() as details:
-                async for batch in status_batches():
+                async for batch in status_batches(rooms):
                     now = _now()
                     configured = set(room_config.get_room_ids())
                     for room, (uid, info) in batch.items():
@@ -692,7 +704,7 @@ async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
             if startup is not None:
                 startup.checked_uids = polled_uids
                 startup.changed.set()
-        await asyncio.sleep(3)
+        await asyncio.sleep(poll_delay)
 
 
 def _record_stream_segment(room_id: int, end_dt: datetime.datetime) -> str | None:

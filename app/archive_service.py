@@ -528,7 +528,9 @@ def archive_room_live_stats(target_month: str | None = None) -> int:
                         f"INSERT INTO `{table_name}` ({quoted_columns}) "
                         f"SELECT incoming.* FROM (SELECT {quoted_columns} FROM `room_live_stats` "
                         "WHERE date >= :start AND date < :end) AS incoming "
-                        f"ON DUPLICATE KEY UPDATE invalid_live_seconds = `{table_name}`.invalid_live_seconds "
+                        "ON DUPLICATE KEY UPDATE "
+                        f"duration = `{table_name}`.duration + incoming.duration, "
+                        f"invalid_live_seconds = `{table_name}`.invalid_live_seconds "
                         "+ incoming.invalid_live_seconds"
                     ),
                     {"start": start_dt, "end": end_dt},

@@ -783,7 +783,7 @@ def test_missing_start_during_grace_waits_for_confirmed_reopen(duration_state, m
     now = reopened + datetime.timedelta(seconds=5)
     observations = iter([{"live_status": 1}, {"live_status": 1, "live_time": int(reopened.timestamp())}])
 
-    async def batches():
+    async def batches(_rooms):
         yield {ROOM: (99, next(observations))}
 
     async def no_detail(_):

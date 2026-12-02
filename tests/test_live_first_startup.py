@@ -1,5 +1,7 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import anyio
@@ -134,6 +136,7 @@ def test_status_snapshot_handles_missing_rooms_and_multiple_batches(monkeypatch:
     monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: list(range(1, 126)))
     monkeypatch.setattr(runtime_state, "ROOM_UIDS", {room: room for room in range(1, 126)})
     monkeypatch.setattr(runtime_state, "aiohttp_session", Session())
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     # When: the real startup snapshot requests the full room list.
     async def collect():
@@ -144,6 +147,40 @@ def test_status_snapshot_handles_missing_rooms_and_multiple_batches(monkeypatch:
     # Then: missing inactive entries do not block startup or hide later live rooms.
     assert live_rooms == {1, 101, 125}
     assert batch_sizes == [100, 25]
+
+
+@pytest.mark.parametrize(("uid_count", "batch_sizes", "delay"), [
+    (99, [99], 30), (100, [100], 30), (101, [100, 1], 15), (201, [100, 100, 1], 15),
+])
+def test_status_requests_wait_between_batches_and_rounds(monkeypatch, uid_count, batch_sizes, delay):
+    rooms = list(range(1, uid_count + 1))
+    # Include a second room for UID 1, an unresolved room, and a stale unconfigured UID.
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [*rooms, -1, -2])
+    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {**{r: r for r in rooms}, -1: 1, -3: 999})
+    events = []
+
+    @asynccontextmanager
+    async def get(url, *, params, **kwargs):
+        assert url == bilibili_gateway.LIVE_STATUS_API
+        events.append(("request", len(params)))
+        if len(events) == 1:
+            raise TimeoutError
+        yield SimpleNamespace(status=200, json=AsyncMock(return_value={"data": {}}))
+
+    expected = []
+    for size in [*batch_sizes, batch_sizes[0]]:
+        expected.extend([("request", size), ("wait", delay)])
+
+    async def wait(seconds):
+        events.append(("wait", seconds))
+        if len(events) >= len(expected):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=get))
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(monitoring_jobs.monitor_all_rooms_status())
+    assert events == expected
 
 
 def test_startup_waits_for_uid_and_all_auth_replies_before_refreshing_attention(monkeypatch, tmp_path):
@@ -178,7 +215,7 @@ def test_startup_waits_for_uid_and_all_auth_replies_before_refreshing_attention(
             if room_id == 20:
                 refresh_finished.set()
 
-        async def status():
+        async def status(_rooms):
             yield {room: (uid, {"live_status": int(room == 10), "live_time": int(monitoring_jobs._now().timestamp())})
                    for room, uid in runtime_state.ROOM_UIDS.items()}
 
@@ -319,7 +356,7 @@ def test_startup_timeout_releases_healthy_rooms_and_keeps_retrying(monkeypatch):
         monkeypatch.setattr(runtime_state, "ATTENTION_QUEUE", attention_queue)
         monkeypatch.setattr(runtime_state, "DAILY_ATTENTION_QUEUE", daily_queue)
         monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [10, 20, 30, 40])
-        async def statuses():
+        async def statuses(_rooms):
             yield {rid: (rid, {"live_status": int(rid in (10, 20)), "live_time": 1500000000}) for rid in (10, 20, 30, 40)}
 
         monkeypatch.setattr(monitoring_jobs, "status_batches", statuses)
@@ -440,7 +477,7 @@ def test_ambiguous_rooms_do_not_block_siblings_or_admit_events(monkeypatch):
         start = 1500000000
         checked = []
 
-        async def batches():
+        async def batches(_rooms):
             yield {1: (10, {"live_status": 1}), 2: (20, None),
                    3: (30, {"live_status": 1, "live_time": start})}
             await fetch_started.wait()

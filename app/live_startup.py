@@ -10,15 +10,24 @@ import aiohttp
 from . import bilibili_gateway, room_config, runtime_state
 
 logger = logging.getLogger(__name__)
+STATUS_BATCH_SIZE = 100
+STATUS_BATCH_INTERVAL_SECONDS = 15
 
 
-async def status_batches() -> AsyncIterator[dict[int, tuple[int, dict | None]]]:
+def status_room_uids() -> dict[int, int]:
+    return {room: runtime_state.ROOM_UIDS[room] for room in room_config.get_room_ids()
+            if room in runtime_state.ROOM_UIDS}
+
+
+async def status_batches(rooms: dict[int, int] | None = None) -> AsyncIterator[dict[int, tuple[int, dict | None]]]:
     """Yield successful batches immediately. A failed batch is retried on the next poll."""
-    rooms = {room: runtime_state.ROOM_UIDS[room] for room in room_config.get_room_ids()
-             if room in runtime_state.ROOM_UIDS}
+    if rooms is None:
+        rooms = status_room_uids()
     uids = list(dict.fromkeys(rooms.values()))
-    for offset in range(0, len(uids), 100):
-        batch = uids[offset:offset + 100]
+    for offset in range(0, len(uids), STATUS_BATCH_SIZE):
+        if offset:
+            await asyncio.sleep(STATUS_BATCH_INTERVAL_SECONDS)
+        batch = uids[offset:offset + STATUS_BATCH_SIZE]
         try:
             async with runtime_state.aiohttp_session.get(
                 bilibili_gateway.LIVE_STATUS_API,
