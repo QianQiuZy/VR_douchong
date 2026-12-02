@@ -1097,8 +1097,138 @@ def test_real_room_visibility_keeps_mysql_writes_and_complete_snapshots(services
         cache.reader.close()
 
 
+@pytest.fixture
+def opening_ws(services, monkeypatch):
+    from asyncio import Queue
+    from app import metrics_runtime
+    from app.repositories import live_sessions, live_session_snapshots, live_stats, monthly, session_15m, session_duration, super_chat
+
+    _, _, factory, first_day = services
+    for module in (monthly, live_sessions, live_session_snapshots, live_stats, session_15m, session_duration, super_chat):
+        monkeypatch.setattr(module, "Session", factory)
+    for key in ("CURRENT_SESSIONS", "STREAM_STARTS", "LAST_STATUS", "LIVE_INFO", "CONCURRENCY_CACHE",
+                "PENDING_SESSION_ENDS", "DANMAKU_PENDING"):
+        monkeypatch.setattr(runtime_state, key, {})
+    for key in ("_buckets", "_failed_writes", "_opening_payments"):
+        monkeypatch.setattr(metrics_runtime, key, {})
+    for key in ("GUARD_FANS_QUEUE", "ATTENTION_QUEUE"):
+        monkeypatch.setattr(runtime_state, key, Queue())
+    return factory, first_day
+
+
+def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, monkeypatch, request):
+    from types import SimpleNamespace
+    from app import danmaku_metrics, event_ingestion, metrics_runtime, monitoring_jobs, redis_metrics
+    from app.models import RoomBlindBoxMonthly
+
+    factory, first_day = opening_ws
+    room = 742001
+    client = SimpleNamespace(room_id=room)
+    start = first_day + datetime.timedelta(hours=12)
+    timestamp = int(start.timestamp())
+    monkeypatch.setattr(danmaku_metrics, "_started", first_day)
+    payer_client = redis.Redis(host="127.0.0.1", port=int(os.environ["VR_CACHE_TEST_REDIS_PORT"]), db=12)
+    monkeypatch.setattr(redis_metrics, "_client", payer_client)
+    handler = event_ingestion.MyHandler()
+    offline = {"live_status": 0}
+    live = {"live_status": 1, "live_time": timestamp}
+    assert monitoring_jobs._apply_room_status(room, offline, start)
+
+    def send_gift(seconds, value, uid, cost=None):
+        handler._on_gift(client, SimpleNamespace(
+            gift_name="gift", uid=uid, uname="QA", num=1, timestamp=timestamp + seconds,
+            total_price=value, total_coin=value if cost is None else cost, is_blind_box=cost is not None,
+        ))
+
+    send_gift(-1, 10000, 99)
+    send_gift(0, 2000, 101)
+    send_gift(1, 1500, 101, cost=2000)
+    handler._on_user_toast_v2(client, SimpleNamespace(uid=102, price=198000, num=1, guard_level=3, start_time=timestamp+2))
+    handler._on_super_chat(client, SimpleNamespace(uid=102, price=20, message="SC", start_time=timestamp+3))
+    for delta in (-1, 0, 4):
+        handler._on_danmaku(client, SimpleNamespace(uid=103, timestamp=timestamp+delta, dm_type=1))
+    assert monitoring_jobs._apply_room_status(room, offline, start)
+    with factory() as sql:
+        assert not sql.query(LiveSession).filter_by(room_id=room).count()
+        assert sql.query(SuperChatLog).filter_by(room_id=room).count() == 1
+    assert len(runtime_state.WS_EVENT_BUFFERS[room].events) == 8
+    assert not monitoring_jobs._apply_room_status(room, {"live_status": 1}, start)
+    now = start + datetime.timedelta(seconds=5)
+    for _ in range(2):
+        assert monitoring_jobs._apply_room_status(room, live, now)
+    assert room not in runtime_state.WS_EVENT_BUFFERS
+    sid = runtime_state.CURRENT_SESSIONS[room]
+    request.addfinalizer(lambda: payer_client.delete(
+        f"vr:payer:session:{sid}", f"vr:payer:bucket:{sid}:0",
+        f"vr:payer:day:{start:%Y%m%d}:{room}", f"vr:payer:month:{start:%Y%m}:{room}", f"vr:steel:{start:%Y%m%d}",
+    ))
+    send_gift(6, 1000, 104)
+    metrics_runtime.checkpoint_session(sid, start + datetime.timedelta(seconds=7))
+    month = start.strftime("%Y%m")
+    with factory() as sql:
+        for row in (sql.get(LiveSession, sid), sql.get(LiveSession15mStats, (sid, 0))):
+            assert (row.gift, row.guard, row.super_chat, row.payer_count) == (4.5, 198, 20, 3)
+            assert (row.blind_box_count, row.blind_box_profit) == (1, -5)
+            assert row.danmaku_count == row.emoticon_danmaku_count == 2
+            assert row.danmaku_user_count == 1
+        for row in (sql.get(RoomStatsMonthly, (room, month)), sql.get(RoomLiveStats, (room, start.date()))):
+            assert (row.gift, row.guard, row.super_chat, row.payer_count) == (14.5, 198, 20, 4)
+        assert sql.query(RoomBlindBoxMonthly).filter_by(room_id=room).one().blind_box_count == 1
+        assert sql.get(RoomLiveStats, (room, start.date())).steel_coin_count == 1
+        assert sql.query(SuperChatLog).filter_by(room_id=room).count() == 1
+
+
+@pytest.mark.parametrize("failure", ["lost_sql_ack", "redis_unavailable"])
+def test_opening_payment_retry_preserves_event_buckets(opening_ws, monkeypatch, failure):
+    from dataclasses import replace
+    from sqlalchemy.exc import SQLAlchemyError
+    from app import metrics_runtime, monitoring_jobs
+    from app.repositories import session_15m
+
+    factory, start = opening_ws
+    lifecycle = replace(monitoring_jobs.lifecycle_dependencies(), capture_end_snapshot=None)
+    monkeypatch.setattr(monitoring_jobs, "lifecycle_dependencies", lambda: lifecycle)
+    room = 742002
+    assert monitoring_jobs._apply_room_status(room, {"live_status": 1, "live_time": int(start.timestamp())}, start)
+    sid = runtime_state.CURRENT_SESSIONS[room]
+    boundary = start + datetime.timedelta(minutes=15)
+    restart = boundary - datetime.timedelta(seconds=2)
+    assert monitoring_jobs._apply_room_status(room, {"live_status": 0}, restart - datetime.timedelta(seconds=3))
+    # An in-flight sample has already advanced the bucket past the earlier gift.
+    metrics_runtime.record_concurrency(sid, boundary, 9)
+    window = runtime_state.WS_EVENT_BUFFERS[room]
+    window.add(room, boundary, {"gift": 2}, 7)
+    window.add(room, boundary - datetime.timedelta(seconds=1), {"gift": 3}, 7)
+    window.add(room, restart - datetime.timedelta(seconds=1), {"gift": 100}, 9)
+
+    def lose_ack(*args):
+        session_15m.save_opening_payments(*args)
+        raise SQLAlchemyError("lost commit acknowledgement")
+
+    def redis_down(*args):
+        raise redis.ConnectionError("offline")
+
+    with monkeypatch.context() as interrupted:
+        if failure == "lost_sql_ack":
+            interrupted.setattr(metrics_runtime, "save_opening_payments", lose_ack)
+        else:
+            interrupted.setattr(metrics_runtime, "opening_payer_sizes", redis_down)
+        assert monitoring_jobs._apply_room_status(room, {"live_status": 1, "live_time": int(restart.timestamp())}, boundary)
+        assert runtime_state.CURRENT_SESSIONS[room] == sid
+        assert metrics_runtime.pending_payment_rooms() == {room}
+        metrics_runtime.record_concurrency(sid, boundary + datetime.timedelta(minutes=15), 10)
+    metrics_runtime.retry_failed_buckets()
+    assert not metrics_runtime.pending_payment_rooms()
+    with factory() as sql:
+        assert (sql.get(LiveSession, sid).gift, sql.get(LiveSession, sid).payer_count) == (5, 1)
+        rows = sql.query(LiveSession15mStats).filter_by(session_id=sid).order_by(LiveSession15mStats.bucket_index).all()
+        assert [(r.gift, r.payer_count, r.sample_count) for r in rows] == [(3, 1, 0), (2, 1, 1)]
+
+
 def test_danmaku_senders_from_web_event_to_redis_archive_and_api(services, monkeypatch):
+    import asyncio
     from conftest import _ORIG_INSPECT
+    from app.ws_event_buffer import RoomEventBuffer
     from types import SimpleNamespace
     from app import archive_service, danmaku_archive, danmaku_metrics as dm, event_ingestion
     from app import metrics_runtime, monitoring_jobs
@@ -1123,16 +1253,28 @@ def test_danmaku_senders_from_web_event_to_redis_archive_and_api(services, monke
     assert sid
     monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
     monkeypatch.setattr(metrics_runtime, "_buckets", {})
-    monkeypatch.setitem(runtime_state.CURRENT_SESSIONS, rid, sid)
-    monkeypatch.setitem(runtime_state.LAST_STATUS, rid, 1)
-    metrics_runtime.start_session(sid, rid, start)
+    monkeypatch.setitem(runtime_state.LAST_STATUS, rid, 0)
     handler = event_ingestion.MyHandler()
-    for minute, uid in [(0, 99), (1, 99), (2, 42), (3, "unknown"), (15, 42), (16, 50)]:
+
+    def receive(minute, uid):
         handler._on_danmaku(SimpleNamespace(room_id=rid), SimpleNamespace(
             uid=uid, timestamp=int((start + datetime.timedelta(minutes=minute)).timestamp()),
             dm_type=1 if minute in (0, 3, 15) else 0,
             msg="[大笑][大笑]", mode_info={"extra": {"emots": {"[大笑]": {}}}},
         ))
+
+    async def first_status():
+        runtime_state.WS_EVENT_BUFFERS[rid] = RoomEventBuffer()
+        receive(0, 99)
+        assert rid not in runtime_state.DANMAKU_PENDING
+        metrics_runtime.start_session(sid, rid, start)
+        monkeypatch.setitem(runtime_state.CURRENT_SESSIONS, rid, sid)
+        monkeypatch.setitem(runtime_state.LAST_STATUS, rid, 1)
+        event_ingestion.release_ws_buffer(rid, start, start + datetime.timedelta(seconds=10))
+
+    asyncio.run(first_status())
+    for minute, uid in [(1, 99), (2, 42), (3, "unknown"), (15, 42), (16, 50)]:
+        receive(minute, uid)
         if minute in (2, 16):
             monitoring_jobs.flush_pending_danmaku_for_room(rid, sid)
 
@@ -1569,7 +1711,8 @@ def test_month_end_archive_preserves_earlier_session_duration(services, monkeypa
     month = month_str(start)
     archive = tables.room_live_stats_table_name(month)
     with Session.begin() as session:
-        session.add(RoomLiveStats(room_id=room_id, date=start.date(), duration=4500))
+        session.add(RoomLiveStats(room_id=room_id, date=start.date(), duration=4500,
+                                  gift=12.5, guard=198, super_chat=30, payer_count=2, steel_coin_count=1))
         broadcast = LiveSession(room_id=room_id, month=month, start_time=start)
         session.add(broadcast)
         session.flush()
@@ -1587,6 +1730,50 @@ def test_month_end_archive_preserves_earlier_session_duration(services, monkeypa
             assert session.get(RoomLiveStats, (room_id, start.date())) is None
             assert RoomLiveStats.month_aggregate_for_month(room_id, month, session=session) == (7200, 1)
             assert session.get(RoomLiveStats, (room_id, end.date())).duration == 300
+        with TestClient(api_app.app) as http:
+            response = http.get("/gift/attention", params={"room_id": room_id, "month": month})
+            assert response.status_code == 200
+            day, = response.json()["attention"]
+            assert [day[k] for k in ("gift", "guard", "super_chat", "payer_count", "steel_coin_count")] == [
+                12.5, 198, 30, 2, 1]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS `{archive}`"))
+
+
+def test_archive_daily_metrics_preserves_ambiguous_days_and_counts_late_payments_once(services, monkeypatch):
+    from conftest import _ORIG_INSPECT
+    from app import archive_service
+    from app.repositories import live_stats, tables
+
+    _, engine, factory, midnight = services
+    day = midnight.date() - datetime.timedelta(days=1)
+    month = day.strftime("%Y%m")
+    for module in (archive_service, tables):
+        monkeypatch.setattr(module, "engine", engine)
+        monkeypatch.setattr(module, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(live_stats, "Session", factory)
+    archive = tables.ensure_room_live_stats_archive_table(month)
+    try:
+        with factory.begin() as sql:
+            for room in (81, 82, 83):
+                sql.add(RoomLiveStats(room_id=room, date=day, gift=5, payer_count=3, steel_coin_count=1))
+            sql.flush()
+            # A legacy copy could include the same payments. Preserve it for reconciliation.
+            sql.execute(text(f"INSERT INTO `{archive}` SELECT * FROM room_live_stats WHERE room_id = 81"))
+            # The archive already has independent fields and a newer payer snapshot.
+            sql.execute(text(f"INSERT INTO `{archive}` SELECT * FROM room_live_stats WHERE room_id = 82"))
+            sql.execute(text(f"UPDATE `{archive}` SET gift=0,steel_coin_count=0,guard=198,payer_count=4 WHERE room_id=82"))
+        RoomLiveStats.add_metrics(83, day, gift=2.5, payer_count=4, steel_coin_delta=1)
+        assert archive_service.archive_room_live_stats(month) == 1
+        assert archive_service.archive_room_live_stats(month) == 0
+        with factory() as sql:
+            assert sql.get(RoomLiveStats, (81, day)).gift == 5
+            assert sql.get(RoomLiveStats, (82, day)) is None
+            assert sql.get(RoomLiveStats, (83, day)) is None
+            assert sql.execute(text(f"SELECT room_id,gift,guard,payer_count,steel_coin_count FROM `{archive}` "
+                                    "WHERE room_id BETWEEN 81 AND 83 ORDER BY room_id")).all() == [
+                (81, 5, 0, 3, 1), (82, 5, 198, 4, 1), (83, 7.5, 0, 4, 2)]
     finally:
         with engine.begin() as conn:
             conn.execute(text(f"DROP TABLE IF EXISTS `{archive}`"))

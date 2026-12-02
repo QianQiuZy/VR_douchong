@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .. import DanmakuBucketTarget, DanmakuCounts
 from .. import danmaku_metrics, rounded_concurrency
 from ..database import Session
-from .danmaku import claim_replay, increments, upsert_fields
+from .danmaku import claim_batch, claim_replay, increments, upsert_fields
 from .history import notify_history_change
 from .tables import month_str, normalize_month_code
 
@@ -48,6 +48,35 @@ def read_open_metrics(model, parent, session_id: int):
             )).order_by(model.bucket_index.desc()).limit(1)
         ).first()
     return latest, int(total or 0), int(samples or 0), int(maximum or 0), int(payers or 0)
+
+
+def save_opening_payments(session_id, room_id, token, groups, session_size, bucket_sizes) -> None:
+    """Commit the parent and exact event-time buckets together, including the retry cursor."""
+    from ..models import LiveSession, LiveSession15mStats
+
+    with Session.begin() as session:
+        if not claim_batch(session, f"opening-payments:{room_id}", token):
+            return
+        parent = session.get(LiveSession, session_id, with_for_update=True)
+        if parent is None:
+            raise SQLAlchemyError(f"Missing live session {session_id} for buffered payments")
+        parent.payer_count = max(parent.payer_count, session_size)
+        for target, group in groups.items():
+            row = session.get(LiveSession15mStats, (session_id, target.bucket_index), with_for_update=True)
+            if row is None:
+                row = LiveSession15mStats(
+                    session_id=session_id, room_id=room_id, month=target.month,
+                    bucket_index=target.bucket_index, start_time=target.start_time,
+                    emoticon_danmaku_count=0, danmaku_user_count=0 if danmaku_metrics.covered(target.start_time) else None,
+                )
+                session.add(row)
+            # A danmaku-only placeholder has the scheduled end even while the bucket is open.
+            has_metrics = row.sample_count or row.payer_count or row.gift or row.guard or row.super_chat or row.blind_box_count
+            row.end_time = max(row.end_time, group.last_event) if has_metrics else group.last_event
+            row.payer_count = max(row.payer_count or 0, bucket_sizes.get(target.bucket_index, 0))
+            for field, delta in group.amounts.items():
+                setattr(row, field, (getattr(row, field) or 0) + delta)
+                setattr(parent, field, getattr(parent, field) + delta)
 
 
 def upsert_stats(

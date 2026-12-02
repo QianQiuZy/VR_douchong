@@ -23,6 +23,7 @@ from . import (
 from .metrics_runtime import (
     current_bucket_index,
     danmaku_bucket_target,
+    queue_opening_payments,
     record_payment,
     restore_session,
 )
@@ -38,6 +39,7 @@ from .redis_metrics import register_payer
 from .repositories.entries import save_entries
 from .runtime_state import SHANGHAI
 from .whale_metrics import record_whale_revenue
+from .ws_event_buffer import BucketPayments
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +271,39 @@ def _timestamp_to_datetime(value: float | str | None) -> datetime.datetime | Non
     return None
 
 
+def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.datetime) -> bool:
+    """Assign this window once. Return whether the caller should flush danmaku."""
+    session_id = runtime_state.event_session(room_id)
+    if session_id is None or danmaku_bucket_target(session_id, start) is None:
+        return False
+    window = runtime_state.take_ws_buffer(room_id)
+    if window is None:
+        return False
+    payments = {}
+    pending = runtime_state.DANMAKU_PENDING.get(room_id)
+    has_danmaku = False
+    for _, event_time, metrics, uid in window.events:
+        if not start <= event_time <= now:
+            continue
+        target = danmaku_bucket_target(session_id, event_time)
+        if isinstance(metrics, DanmakuCounts):
+            if pending is None:
+                runtime_state.DANMAKU_PENDING[room_id] = pending = PendingDanmaku()
+            pending.add(event_time, metrics, target, uid)
+            has_danmaku = True
+        else:
+            if target not in payments:
+                payments[target] = BucketPayments(event_time)
+            group = payments[target]
+            group.amounts.update(metrics)
+            group.last_event = max(group.last_event, event_time)
+            if uid > 0:
+                group.uids.add(uid)
+    if payments:
+        queue_opening_payments(session_id, payments)
+    return has_danmaku
+
+
 class MyHandler(blivedm.BaseHandler):
     def _on_red_pocket_v2_new(self, client, message: PopularityRedPocketV2NewMessage) -> None:
         red_pocket_monitor.receive(client, message)
@@ -313,7 +348,6 @@ class MyHandler(blivedm.BaseHandler):
         super_chat: float = 0.0,
         steel_coin: bool = False,
     ) -> bool:
-        session_id = self._resolve_session(client, session_id, event_time)
         registration = None
         if int(uid or 0) > 0:
             registration = register_payer(
@@ -349,6 +383,31 @@ class MyHandler(blivedm.BaseHandler):
         )
         return bool(registration is not None and registration.bucket is not None and registration.bucket.added)
 
+    def _record_payment(self, client, event_time, uid, category, value, coins, event_key, *, steel_coin=False):
+        room_id = client.room_id
+        amounts = {category: value}
+        window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
+        if window is not None:
+            window.add(room_id, event_time, amounts, int(uid or 0))
+        month = event_time.strftime("%Y%m")
+        record_whale_revenue(room_id, month, int(uid or 0), coins, event_key, category)
+        RoomStatsMonthly.add_amounts(room_id, month, **amounts)
+        if window is not None:
+            self._record_payment_metrics(client, None, uid, event_time, steel_coin=steel_coin, **amounts)
+            return amounts
+
+        session_id = runtime_state.event_session(room_id)
+        if session_id:
+            LiveSession.add_values_by_id(session_id, **amounts)
+        elif room_id not in runtime_state.SESSION_ATTRIBUTION_PAUSED:
+            LiveSession.add_values_by_room_open(room_id, **amounts)
+        session_id = self._resolve_session(client, session_id, event_time)
+        added = self._record_payment_metrics(client, session_id, uid, event_time, steel_coin=steel_coin, **amounts)
+        active = runtime_state.event_session(room_id)
+        if active:
+            record_payment(active, event_time, payer_added=added, **amounts)
+        return None
+
     def _record_blind_box(
         self,
         client,
@@ -356,6 +415,7 @@ class MyHandler(blivedm.BaseHandler):
         total_price: int,
         total_coin: int | None,
         event_time: datetime.datetime,
+        buffered: dict | None = None,
     ) -> None:
         if num <= 0:
             return
@@ -366,6 +426,10 @@ class MyHandler(blivedm.BaseHandler):
         else:
             profit = dependencies.profit_to_tenths(total_price, total_coin)
         RoomBlindBoxMonthly.add_amounts(client.room_id, event_time.strftime("%Y%m"), count=num, profit=profit)
+        if buffered is not None:
+            # Share one window slot with the gift that contained this blind box.
+            buffered.update(blind_box_count=num, blind_box_profit=profit)
+            return
         session_id = runtime_state.event_session(client.room_id)
         if session_id:
             LiveSession.add_values_by_id(session_id, blind_box_count=num, blind_box_profit=profit)
@@ -391,7 +455,7 @@ class MyHandler(blivedm.BaseHandler):
         trigger_cookie_alert: bool = False,
         event_time: datetime.datetime | None = None,
         event_key: str | None = None,
-    ) -> None:
+    ) -> dict | None:
         dependencies = _configured_dependencies()
         value = total_coin / 1000
         event_time = event_time or datetime.datetime.now().astimezone().replace(tzinfo=None)
@@ -399,34 +463,12 @@ class MyHandler(blivedm.BaseHandler):
             f"gift:{client.room_id}:{uid}:{int(event_time.timestamp())}:"
             f"{gift_name}:{num}:{total_coin}"
         )
-        record_whale_revenue(
-            client.room_id,
-            event_time.strftime("%Y%m"),
-            int(uid or 0),
-            int(total_coin),
-            resolved_event_key,
-            "gift",
-        )
-        RoomStatsMonthly.add_amounts(client.room_id, event_time.strftime("%Y%m"), gift=value)
-        session_id = runtime_state.event_session(client.room_id)
-        if session_id:
-            LiveSession.add_values_by_id(session_id, gift=value)
-        elif client.room_id not in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-            LiveSession.add_values_by_room_open(client.room_id, gift=value)
-        bucket_payer_added = self._record_payment_metrics(
-            client,
-            session_id,
-            uid,
-            event_time,
-            gift=value,
-        )
-        active_session_id = runtime_state.event_session(client.room_id)
-        if active_session_id:
-            record_payment(active_session_id, event_time, gift=value, payer_added=bucket_payer_added)
+        buffered = self._record_payment(client, event_time, uid, "gift", value, int(total_coin), resolved_event_key)
         log_message = f"[{client.room_id}] {uname} uid{uid} 赠送 {gift_name}×{num} ({value:.2f})"
         logger.info(log_message)
         if trigger_cookie_alert and uid == 0:
             dependencies.send_cookie_invalid_email(log_message)
+        return buffered
 
     @staticmethod
     def _parse_common_notice_gift(message) -> tuple[str, str]:
@@ -444,24 +486,30 @@ class MyHandler(blivedm.BaseHandler):
             room_id = client.room_id
             if room_id is None:
                 return
-            if getattr(message, "is_mirror", False) or runtime_state.LAST_STATUS.get(room_id, 0) != 1:
+            if getattr(message, "is_mirror", False):
+                return
+            window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
+            if window is None and runtime_state.LAST_STATUS.get(room_id, 0) != 1:
                 return
             event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or datetime.datetime.now().astimezone().replace(tzinfo=None)
-            session_id = runtime_state.event_session(room_id)
-            target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
-            if target is None:
-                session_id = self._resolve_session(client, None, event_time)
-                target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
             counts = DanmakuCounts.from_privilege_type(
                 int(getattr(message, "privilege_type", 0) or 0),
                 dm_type=getattr(message, "dm_type", 0),
             )
-            pending = runtime_state.DANMAKU_PENDING.setdefault(room_id, PendingDanmaku())
             raw_uid = getattr(message, "uid", 0)
             try:
                 uid = int(raw_uid)
             except (TypeError, ValueError, OverflowError):
                 uid = 0
+            if window is not None:
+                window.add(room_id, event_time, counts, max(uid, 0))
+                return
+            session_id = runtime_state.event_session(room_id)
+            target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
+            if target is None:
+                session_id = self._resolve_session(client, None, event_time)
+                target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
+            pending = runtime_state.DANMAKU_PENDING.setdefault(room_id, PendingDanmaku())
             pending.add(event_time, counts, target, max(uid, 0))
         except Exception as exc:
             logger.exception("[Danmaku] 统计弹幕时出错: %s", type(exc).__name__, exc_info=False)
@@ -469,8 +517,8 @@ class MyHandler(blivedm.BaseHandler):
     def _on_gift(self, client, message) -> None:
         try:
             total_coin = message.total_coin
-            event_time = _timestamp_to_datetime(getattr(message, "timestamp", None))
-            self._record_gift(
+            event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or datetime.datetime.now().astimezone().replace(tzinfo=None)
+            buffered = self._record_gift(
                 client,
                 message.gift_name,
                 message.num,
@@ -497,7 +545,8 @@ class MyHandler(blivedm.BaseHandler):
                     int(message.num or 0),
                     int(message.total_price or 0),
                     cost,
-                    event_time or datetime.datetime.now().astimezone().replace(tzinfo=None),
+                    event_time,
+                    buffered,
                 )
         except Exception as exc:
             logger.exception("处理礼物记录时出错: %s", type(exc).__name__, exc_info=False)
@@ -556,30 +605,7 @@ class MyHandler(blivedm.BaseHandler):
             f"guard:{room_id}:{uid}:{int(event_time.timestamp())}:"
             f"{guard_level}:{num}:{price}"
         )
-        record_whale_revenue(
-            room_id,
-            event_time.strftime("%Y%m"),
-            int(uid or 0),
-            int(total_coins),
-            resolved_event_key,
-            "guard",
-        )
-        RoomStatsMonthly.add_amounts(room_id, event_time.strftime("%Y%m"), guard=value)
-        session_id = runtime_state.event_session(room_id)
-        if session_id:
-            LiveSession.add_values_by_id(session_id, guard=value)
-        elif room_id not in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-            LiveSession.add_values_by_room_open(room_id, guard=value)
-        bucket_payer_added = self._record_payment_metrics(
-            client,
-            session_id,
-            uid,
-            event_time,
-            guard=value,
-        )
-        active_session_id = runtime_state.event_session(room_id)
-        if active_session_id:
-            record_payment(active_session_id, event_time, guard=value, payer_added=bucket_payer_added)
+        self._record_payment(client, event_time, uid, "guard", value, total_coins, resolved_event_key)
         logger.info(
             "[%s] %s %s 上舰 lvl=%s num=%s 修正后=%.1f RMB %s",
             room_id,
@@ -631,36 +657,9 @@ class MyHandler(blivedm.BaseHandler):
                 if message_id
                 else f"sc:{room_id}:{uid}:{int(event_time.timestamp())}:{value}:{getattr(message, 'message', '')}"
             )
-            record_whale_revenue(
-                room_id,
-                event_time.strftime("%Y%m"),
-                int(uid or 0),
-                int(value) * 1000,
-                event_key,
-                "super_chat",
+            self._record_payment(
+                client, event_time, uid, "super_chat", value, int(value) * 1000, event_key, steel_coin=value < 30,
             )
-            RoomStatsMonthly.add_amounts(room_id, event_time.strftime("%Y%m"), super_chat=value)
-            session_id = runtime_state.event_session(room_id)
-            if session_id:
-                LiveSession.add_values_by_id(session_id, super_chat=value)
-            elif room_id not in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-                LiveSession.add_values_by_room_open(room_id, super_chat=value)
-            bucket_payer_added = self._record_payment_metrics(
-                client,
-                session_id,
-                message.uid,
-                event_time,
-                super_chat=value,
-                steel_coin=value < 30,
-            )
-            active_session_id = runtime_state.event_session(room_id)
-            if active_session_id:
-                record_payment(
-                    active_session_id,
-                    event_time,
-                    super_chat=value,
-                    payer_added=bucket_payer_added,
-                )
             SuperChatLog.log_sc(room_id, uname, uid, value, getattr(message, "message", "") or "", event_time)
             logger.info("[%s] SC ¥%.2f %s %s: %s", room_id, value, uname, uid, getattr(message, "message", "") or "")
         except Exception as exc:

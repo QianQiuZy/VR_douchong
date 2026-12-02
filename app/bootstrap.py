@@ -307,6 +307,8 @@ async def main() -> None:
         await asyncio.gather(*workers, return_exceptions=True)
         await asyncio.gather(*(client.stop_and_close() for client in tuple(runtime_state.ROOM_CLIENTS.values())),
                              return_exceptions=True)
+        for room_id in tuple(runtime_state.WS_EVENT_BUFFERS):
+            runtime_state.take_ws_buffer(room_id)
         try:
             danmaku_recovery.capture(tuple(runtime_state.DANMAKU_PENDING))
         except (OSError, sqlite3.Error):

@@ -93,6 +93,23 @@ def restore_session_payers(session_id: int, last_bucket: int, expected: int) -> 
         logger.warning("[Redis] 恢复场次付费集合失败 session_id=%s error=%s", session_id, type(exc).__name__)
 
 
+def opening_payer_sizes(session_id: int, groups) -> tuple[int, dict[int, int]]:
+    """Replay only the session and bucket memberships. SADD is safe to retry."""
+    buckets = {target.bucket_index: group.uids for target, group in groups.items() if group.uids}
+    if not buckets:
+        return 0, {}
+    session_key = f"vr:payer:session:{session_id}"
+    memberships = {session_key: set().union(*buckets.values())}
+    memberships.update({f"vr:payer:bucket:{session_id}:{i}": uids for i, uids in buckets.items()})
+    with _client.pipeline(transaction=True) as pipe:
+        for key, members in memberships.items():
+            pipe.sadd(key, *members)
+            pipe.expire(key, REDIS_KEY_TTL_SECONDS)
+            pipe.scard(key)
+        sizes = pipe.execute()[2::3]
+    return sizes[0], dict(zip(buckets, sizes[1:], strict=True))
+
+
 def delete_session_keys(session_id: int) -> None:
     """Delete the long-lived session set after a session has been closed."""
     try:

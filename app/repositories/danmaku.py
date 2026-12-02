@@ -6,9 +6,13 @@ from sqlalchemy import case, func
 def claim_replay(session, counts) -> bool:
     if counts.replay_cursor is None:
         return True
+    return claim_batch(session, *counts.replay_cursor)
+
+
+def claim_batch(session, stream: str, token: str) -> bool:
+    """Claim the next FIFO batch in the same transaction as its deltas."""
     from ..models.recovery import DanmakuReplayCursor
 
-    stream, token = counts.replay_cursor
     row = session.get(DanmakuReplayCursor, stream, with_for_update=True)
     if row is None:
         session.add(DanmakuReplayCursor(stream=stream, token=token))

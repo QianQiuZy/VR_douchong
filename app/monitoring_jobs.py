@@ -546,12 +546,14 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             runtime_state.LIVE_INFO[room_id]["live_time"] = start.strftime("%Y-%m-%d %H:%M:%S")
             changed = False
     if status == 1 and start is None:
+        runtime_state.await_live_segment(room_id)
         runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
         if room_id not in runtime_state.FORCED_OFFLINE_AT and isinstance(info.get("title"), str):
             runtime_state.LIVE_INFO.setdefault(room_id, {})["title"] = info["title"]
         return False
     restored_same = False
     if status == 1 and (previous != 1 or changed):
+        runtime_state.await_live_segment(room_id)
         runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
         pending = room_id in runtime_state.PENDING_SESSION_ENDS and room_id in runtime_state.CURRENT_SESSIONS
         if changed and segment is not None and room_id in runtime_state.CURRENT_SESSIONS:
@@ -594,6 +596,7 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             logger.info("[%s] 直播间开播，开播时间%s", room_id, segment_start.isoformat(sep=" ", timespec="seconds"))
         runtime_state.RECOVERING_ROOMS.discard(room_id)
     elif status != 1:
+        runtime_state.await_live_segment(room_id)
         if room_id in runtime_state.RECOVERING_ROOMS:
             _restore_offline_room(room_id, now)
             runtime_state.RECOVERING_ROOMS.discard(room_id)
@@ -608,6 +611,10 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
     if status == 1 and not restored_same and room_id in runtime_state.CURRENT_SESSIONS:
         runtime_state.observe_live(room_id, runtime_state.CURRENT_SESSIONS[room_id], now)
     runtime_state.LAST_STATUS[room_id] = status
+    if status == 1 and room_id in runtime_state.WS_EVENT_BUFFERS:
+        segment = max(start, runtime_state.STREAM_STARTS.get(room_id, start))
+        if event_ingestion.release_ws_buffer(room_id, segment, now):
+            flush_pending_danmaku_for_room(room_id, runtime_state.event_session(room_id))
     return True
 
 
@@ -647,6 +654,7 @@ def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms 
                 if (start and segment and start > segment and previous and start.strftime("%Y-%m-%d %H:%M:%S") > previous
                         and pending_starts.get(room_id) != start):
                     # A single changed batch timestamp must not split a running session.
+                    runtime_state.await_live_segment(room_id)
                     pending_starts[room_id] = start
                     runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
                     return
@@ -669,6 +677,8 @@ async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
                 logger.warning("[LiveStatus] 读取未结束场次失败 error=%s", type(exc).__name__)
                 await asyncio.sleep(3)
                 continue
+            for room in room_config.get_room_ids():
+                runtime_state.await_live_segment(room)
             runtime_state.RECOVERING_ROOMS.update(open_rooms)
             runtime_state.SESSION_ATTRIBUTION_PAUSED.update(open_rooms)
             startup.inventory_ready.set()

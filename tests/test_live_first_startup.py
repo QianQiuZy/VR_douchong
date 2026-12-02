@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import anyio
 import pytest
 
-from app import bilibili_gateway, bootstrap, metrics_runtime, monitoring_jobs, runtime_state
+from app import bilibili_gateway, bootstrap, event_ingestion, metrics_runtime, monitoring_jobs, room_lifecycle, runtime_state
 from app.blivedm.clients.ws_base import InitError
 
 
@@ -420,19 +420,76 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
         monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=get))
         monkeypatch.setattr(monitoring_jobs, "start_client", start)
         monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", tick)
+        # Normal main.py startup seeds 0 for every configured room.
+        for room in (10, 20):
+            room_lifecycle.ensure_room_state(room)
+        monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+        handler = event_ingestion.MyHandler()
+        flushes = []
+        monkeypatch.setattr(monitoring_jobs, "flush_pending_danmaku_for_room", lambda *args: flushes.append(args))
+
+        def send(room, timestamp, uid, *, mirror=False):
+            handler._on_danmaku(SimpleNamespace(room_id=room), SimpleNamespace(
+                timestamp=timestamp, uid=uid, privilege_type=3, dm_type=1, is_mirror=mirror,
+            ))
+
         with anyio.fail_after(2):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(monitoring_jobs.run_clients_loop)
                 await runtime_state.STARTUP_ATTENTION_READY.wait()
                 assert started == authenticated == [20, 10]
-                assert runtime_state.LAST_STATUS == {}
+                assert runtime_state.LAST_STATUS == {10: 0, 20: 0}
                 assert runtime_state.CURRENT_SESSIONS == {}
                 assert 20 in runtime_state.SESSION_ATTRIBUTION_PAUSED
+                send(10, 1499999999, 100)  # before confirmed start
+                send(10, 1500000000, 101)
+                send(10, 1500000060, 102, mirror=True)
+                send(20, 1500000060, 103)  # will be confirmed offline
+                assert not runtime_state.DANMAKU_PENDING
                 allow_retry.set()
                 await recovered.wait()
                 assert runtime_state.LAST_STATUS == {10: 1, 20: 0}
                 assert runtime_state.CURRENT_SESSIONS == {10: 10}
+                send(10, 1500000910, 104)
+                send(20, 1500000910, 105)
+                info = {"room_id": 10, "uid": 1, "live_status": 1, "live_time": 1500000000}
+                monitoring_jobs._observe_room_status(10, info, None, {}, detail=False)
+                assert set(runtime_state.WS_EVENT_BUFFERS) == {20}
+                assert flushes == [(10, 10)]
+                assert 20 not in runtime_state.DANMAKU_PENDING
+                pending = runtime_state.DANMAKU_PENDING[10]
+                assert pending.monthly["201707"].total == pending.sessions[10].total == 2
+                assert pending.sessions[10].captain == pending.sessions[10].emoticon == 2
+                assert pending.senders[10].counts == {101: 1, 104: 1}
+                assert {k.bucket_index: v.total for k, v in pending.buckets.items()} == {0: 1, 1: 1}
                 assert started == [20, 10]
                 tasks.cancel_scope.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_ws_event_buffer_expires_idle_rooms_and_bounds_each_room(monkeypatch):
+    from app import DanmakuCounts, ws_event_buffer
+
+    now = [0.0]
+    monkeypatch.setattr(ws_event_buffer, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ws_event_buffer, "ROOM_LIMIT", 2)
+
+    async def scenario():
+        buffer = ws_event_buffer.RoomEventBuffer()
+        start = datetime.datetime(2026, 12, 1)
+        for uid in (1, 2, 3):
+            buffer.add(10, start, DanmakuCounts(total=1), uid)
+        assert [e[3] for e in buffer.events] == [2, 3]
+        now[0] = 29
+        buffer.add(10, start, DanmakuCounts(total=1), 4)
+        # Run the same timer callback without waiting 30 real seconds.
+        now[0] = 30
+        buffer.timer.cancel()
+        buffer._expire()
+        assert [e[3] for e in buffer.events] == [4]
+        now[0] = 59
+        buffer.finish()
+        assert not buffer.events and buffer.timer is None
 
     asyncio.run(scenario())

@@ -149,6 +149,7 @@ async def add_room_async(room_id: int, anchor_name: str, dependencies: Lifecycle
     if not room_config.add_room(room_id, anchor_name):
         return False, "房间已存在"
     ensure_room_state(room_id)
+    runtime_state.await_live_segment(room_id)
     RoomInfo.upsert(room_id, anchor_name=anchor_name)
     await dependencies.initialize_room(room_id)
     if runtime_state.aiohttp_session is None:
@@ -170,6 +171,7 @@ async def delete_room_async(room_id: int, dependencies: LifecycleDependencies) -
             logger.debug("[delete] room=%s stop_and_close 触发取消（预期）", room_id)
         except Exception as exc:
             logger.exception("[delete] room=%s stop_and_close 异常: %s", room_id, type(exc).__name__, exc_info=False)
+    runtime_state.take_ws_buffer(room_id)
     if room_id in runtime_state.STREAM_STARTS or room_id in runtime_state.PENDING_SESSION_ENDS:
         end_dt = runtime_state.PENDING_SESSION_ENDS.get(room_id) or dependencies.now()
         dependencies.record_stream_segment(room_id, end_dt)

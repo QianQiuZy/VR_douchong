@@ -41,6 +41,7 @@ def test_red_pocket_dispatch_mapping_and_fixed_expiration(monkeypatch, kind, pri
     }}
     client = SimpleNamespace(room_id=111111)
     handler = event_ingestion.MyHandler()
+    runtime_state.await_live_segment(client.room_id)
     handler.handle(client, command)
     monitor = event_ingestion.red_pocket_monitor
     assert monitor.snapshot(start) == [{"room_id": 111111, **fields, "event_time": start.isoformat()}]
@@ -51,6 +52,7 @@ def test_red_pocket_dispatch_mapping_and_fixed_expiration(monkeypatch, kind, pri
     now[0] += datetime.timedelta(seconds=1)
     assert not monitor.receive(client, PopularityRedPocketV2NewMessage.from_command(command["data"]))
     assert event_ingestion.entry_monitor.queue.empty()
+    assert not runtime_state.WS_EVENT_BUFFERS[client.room_id].events
 
 
 @pytest.mark.parametrize("changes", [
@@ -163,6 +165,10 @@ def test_both_real_protocol_callbacks_deduplicate_without_suppressing_reentry(
 ):
     handler = event_ingestion.MyHandler()
     client = SimpleNamespace(room_id=111111)
+    runtime_state.await_live_segment(client.room_id)
+    handler.handle(client, {"cmd": "_HEARTBEAT", "data": {"popularity": 1}})
+    handler.handle(client, {"cmd": "ROOM_REAL_TIME_MESSAGE_UPDATE", "data": {}})
+    handler.handle(client, {"cmd": "INTERACT_WORD", "data": {"uid": 8, "msg_type": 1, "timestamp": 1700000000}})
     handler.handle(
         client,
         {
@@ -180,6 +186,7 @@ def test_both_real_protocol_callbacks_deduplicate_without_suppressing_reentry(
             },
         )
     asyncio.run(monitor.flush())
+    assert not runtime_state.WS_EVENT_BUFFERS[client.room_id].events
     with entry_db() as session:
         rows = session.scalars(
             select(RoomEntryLog).order_by(RoomEntryLog.event_time)

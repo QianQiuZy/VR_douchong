@@ -213,8 +213,12 @@ def close_session_by_id(model, session_id: int | None, end_dt: datetime.datetime
             if row.room_id not in runtime_state.DANMAKU_RECOVERY_ROOMS and (not pending or session_id not in pending.sessions):
                 settlement = danmaku_metrics.settle(row, f"session:{session_id}", row.start_time)
             changed_month = getattr(row, "month", None)
+            room_id = row.room_id
             session.commit()
-            delete_session_keys(session_id)
+            from ..metrics_runtime import pending_payment_rooms
+
+            if room_id not in pending_payment_rooms():
+                delete_session_keys(session_id)
             if settlement:
                 settlement.committed()
             notify_history_change(changed_month)

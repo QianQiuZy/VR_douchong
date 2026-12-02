@@ -101,6 +101,8 @@ def handle_room_lock(
         if not _invalidate_duration(room_id, session_id, end_time):
             return
     runtime_state.LOCKED_ROOM_UNTIL[room_id] = int(expires.timestamp())
+    runtime_state.take_ws_buffer(room_id)
+    runtime_state.await_live_segment(room_id)
     runtime_state.FORCED_OFFLINE_AT[room_id] = end_time
     runtime_state.LAST_STATUS[room_id] = 0
     runtime_state.LIVE_INFO.setdefault(room_id, {}).update(
@@ -146,6 +148,8 @@ def handle_cut_off(
             runtime_state.STREAM_STARTS.setdefault(room_id, start_time)
     if session_id is not None and not _invalidate_duration(room_id, session_id, end_time):
         return
+    runtime_state.take_ws_buffer(room_id)
+    runtime_state.await_live_segment(room_id)
     runtime_state.FORCED_OFFLINE_AT[room_id] = end_time
     runtime_state.LAST_STATUS[room_id] = 0
     runtime_state.LIVE_INFO.setdefault(room_id, {}).update(

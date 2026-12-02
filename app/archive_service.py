@@ -21,6 +21,7 @@ from . import runtime_state
 from .danmaku_metrics import COLUMNS
 from .database import Session, engine, ensure_nullable_daily_attention
 from .repositories.history import notify_history_change
+from .repositories.live_stats import move_daily_stats
 from .repositories.super_chat import SC_COLUMNS, SC_SAME_ROW
 from .repositories.tables import (
     ensure_attention_archive_table,
@@ -148,10 +149,12 @@ def archive_super_chat_log(target_month: str | None = None) -> int:
 
 
 def closed_session_ids(end_time_before: datetime.datetime) -> tuple[int, ...]:
+    from .metrics_runtime import pending_payment_rooms
+
     with Session() as session:
         query = "SELECT id FROM live_session WHERE month < :current_month AND end_time < :cutoff"
         params = {"current_month": month_str(), "cutoff": end_time_before}
-        blocked = tuple(runtime_state.DANMAKU_RECOVERY_ROOMS)
+        blocked = tuple(runtime_state.DANMAKU_RECOVERY_ROOMS | pending_payment_rooms())
         if blocked:
             statement = text(query + " AND room_id NOT IN :rooms").bindparams(bindparam("rooms", expanding=True))
             params["rooms"] = blocked
@@ -501,50 +504,14 @@ def archive_room_live_stats(target_month: str | None = None) -> int:
     moved_total = 0
     for month_code in sorted(set(months)):
         start_date, end_date = month_range(month_code)
-        start_dt = datetime.datetime.combine(start_date, datetime.time.min)
-        end_dt = datetime.datetime.combine(end_date, datetime.time.min)
         table_name = ensure_room_live_stats_archive_table(month_code)
         try:
             with engine.begin() as conn:
-                rows = conn.execute(
-                    text(
-                        "SELECT room_id FROM `room_live_stats` "
-                        "WHERE date >= :start AND date < :end FOR UPDATE"
-                    ),
-                    {"start": start_dt, "end": end_dt},
-                ).all()
-                if not rows:
-                    continue
-                columns = _archive_columns(
-                    table_name,
-                    ("room_id", "date", "duration", "invalid_live_seconds", "gift", "guard", "super_chat", "payer_count", "steel_coin_count"),
-                )
-                if "invalid_live_seconds" not in columns:
-                    logger.error("[RoomLiveStats] 归档表缺少 invalid_live_seconds，保留主表 month=%s", month_code)
-                    continue
-                quoted_columns = ", ".join(f"`{name}`" for name in columns)
-                conn.execute(
-                    text(
-                        f"INSERT INTO `{table_name}` ({quoted_columns}) "
-                        f"SELECT incoming.* FROM (SELECT {quoted_columns} FROM `room_live_stats` "
-                        "WHERE date >= :start AND date < :end) AS incoming "
-                        "ON DUPLICATE KEY UPDATE "
-                        f"duration = `{table_name}`.duration + incoming.duration, "
-                        f"invalid_live_seconds = `{table_name}`.invalid_live_seconds "
-                        "+ incoming.invalid_live_seconds"
-                    ),
-                    {"start": start_dt, "end": end_dt},
-                )
-                conn.execute(
-                    text(
-                        "DELETE FROM `room_live_stats` "
-                        "WHERE date >= :start AND date < :end"
-                    ),
-                    {"start": start_dt, "end": end_dt},
-                )
-                moved_total += len(rows)
-            notify_history_change(month_code)
-            logger.info(f"[RoomLiveStats] 已归档 {month_code}，记录数 ~{len(rows)}")
+                moved = move_daily_stats(conn, table_name, start_date, end_date)
+            if moved:
+                moved_total += moved
+                notify_history_change(month_code)
+                logger.info("[RoomLiveStats] 已归档 %s，记录数 %s", month_code, moved)
         except SQLAlchemyError as e:
             logger.error(f"[RoomLiveStats] 归档失败 {month_code}: {e}")
     return moved_total

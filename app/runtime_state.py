@@ -11,6 +11,7 @@ import aiohttp
 from . import PendingDanmaku
 from . import config
 from .live_client import AuthenticatedLiveClient
+from .ws_event_buffer import RoomEventBuffer
 
 # Entry timestamps use Shanghai time explicitly, independently of the host TZ.
 SHANGHAI = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Shanghai")
@@ -80,6 +81,22 @@ INVALID_DURATION_SESSIONS: dict[int, int] = {}
 FORCED_OFFLINE_AT: dict[int, datetime.datetime] = {}
 DANMAKU_RECOVERY_ROOMS: set[int] = set()
 DANMAKU_PENDING: dict[int, PendingDanmaku] = {}
+# Rooms waiting for an HTTP-confirmed broadcast segment.
+WS_EVENT_BUFFERS: dict[int, RoomEventBuffer] = {}
+
+
+def await_live_segment(room_id: int) -> None:
+    if room_id not in WS_EVENT_BUFFERS:
+        WS_EVENT_BUFFERS[room_id] = RoomEventBuffer()
+
+
+def take_ws_buffer(room_id: int) -> RoomEventBuffer | None:
+    buffer = WS_EVENT_BUFFERS.pop(room_id, None)
+    if buffer is not None:
+        buffer.finish()
+    return buffer
+
+
 FANS_COUNT: dict[int, int] = {}
 GUARD_COUNTS: dict[int, dict[str, int]] = {}
 CONCURRENCY_CACHE: dict[int, dict[str, int]] = {}

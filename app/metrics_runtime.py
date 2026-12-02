@@ -5,12 +5,19 @@ from __future__ import annotations
 import datetime
 import logging
 import threading
+from collections import deque
 from dataclasses import dataclass, replace
+from uuid import uuid4
+
+from redis import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import DanmakuBucketTarget, DanmakuCounts, rounded_concurrency, runtime_state
 from .models import LiveSession, LiveSession15mStats
-from .redis_metrics import restore_session_payers
-from .repositories.session_15m import read_open_metrics
+from .redis_metrics import opening_payer_sizes, restore_session_payers
+from .repositories.history import notify_history_change
+from .repositories.session_15m import read_open_metrics, save_opening_payments
+from .ws_event_buffer import BucketPayments
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +65,56 @@ class _Bucket:
 _buckets: dict[int, _Bucket] = {}
 _lock = threading.RLock()
 _failed_writes: dict[tuple[int, int], tuple[_Bucket, datetime.datetime]] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _OpeningPayments:
+    session_id: int
+    token: str
+    groups: dict[DanmakuBucketTarget, BucketPayments]
+
+
+_opening_payments: dict[int, deque[_OpeningPayments]] = {}
+
+
+def pending_payment_rooms() -> set[int]:
+    with _lock:
+        return set(_opening_payments)
+
+
+def queue_opening_payments(session_id: int, groups: dict[DanmakuBucketTarget, BucketPayments]) -> None:
+    with _lock:
+        bucket = _buckets[session_id]
+        _buckets[session_id] = _advance(bucket, max(group.last_event for group in groups.values()))
+        queue = _opening_payments.setdefault(bucket.room_id, deque())
+        queue.append(_OpeningPayments(session_id, uuid4().hex, groups))
+        _write_opening_payments(bucket.room_id)
+
+
+def _write_opening_payments(room_id: int) -> None:
+    queue = _opening_payments[room_id]
+    while queue:
+        batch = queue[0]
+        sid = batch.session_id
+        try:
+            session_size, sizes = opening_payer_sizes(sid, batch.groups)
+            save_opening_payments(sid, room_id, batch.token, batch.groups, session_size, sizes)
+        except (RedisError, SQLAlchemyError) as exc:
+            logger.error("[WS] 开播付费统计待重试 room_id=%s session_id=%s error=%s", room_id, sid, type(exc).__name__)
+            return
+        for target, group in batch.groups.items():
+            # Checkpoints replace absolute totals. Carry the same deltas into any
+            # dirty or retained snapshot so a later write cannot erase the replay.
+            failed = _failed_writes.get((sid, target.bucket_index))
+            for bucket in (_buckets.get(sid), failed[0] if failed else None):
+                if bucket is None or bucket.bucket_index != target.bucket_index:
+                    continue
+                for field, delta in group.amounts.items():
+                    setattr(bucket, field, getattr(bucket, field) + delta)
+                bucket.payer_count = max(bucket.payer_count, sizes.get(target.bucket_index, 0))
+        queue.popleft()
+        notify_history_change(next(iter(batch.groups)).month)
+    del _opening_payments[room_id]
 
 
 def start_session(session_id: int, room_id: int, start_time: datetime.datetime) -> None:
@@ -172,6 +229,10 @@ def _flush(bucket: _Bucket, end_time: datetime.datetime) -> bool:
 
 def _save_bucket(bucket: _Bucket, end_time: datetime.datetime) -> None:
     key = (bucket.session_id, bucket.bucket_index)
+    if bucket.room_id in _opening_payments:
+        if bucket.has_data():
+            _failed_writes[key] = (replace(bucket), end_time)
+        return
     if _flush(bucket, end_time):
         bucket.dirty = False
         _failed_writes.pop(key, None)
@@ -181,8 +242,10 @@ def _save_bucket(bucket: _Bucket, end_time: datetime.datetime) -> None:
 
 def retry_failed_buckets() -> None:
     with _lock:
+        for room_id in tuple(_opening_payments):
+            _write_opening_payments(room_id)
         for key, (bucket, end_time) in tuple(_failed_writes.items()):
-            if _flush(bucket, end_time):
+            if bucket.room_id not in _opening_payments and _flush(bucket, end_time):
                 del _failed_writes[key]
 
 

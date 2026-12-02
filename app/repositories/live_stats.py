@@ -98,6 +98,51 @@ def add_duration(model, room_id: int, date_value: datetime.date, seconds: int) -
     logger.error("[RoomLiveStats] add_duration 最终失败，数据可能不完整。")
 
 
+def move_daily_stats(conn, archive: str, start: datetime.date, end: datetime.date,
+                     *, room_id: int | None = None) -> int:
+    """Move locked days in one transaction. Older manual copies have no provenance."""
+    additive = ("gift", "guard", "super_chat", "steel_coin_count")
+    overlapping = " OR ".join(f"(h.{col} <> 0 AND a.{col} <> 0)" for col in additive)
+    where = "h.date >= :start AND h.date < :end"
+    params = {"start": start, "end": end}
+    if room_id is not None:
+        where += " AND h.room_id = :room"
+        params["room"] = room_id
+    rows = conn.execute(text(
+        f"SELECT h.room_id, h.date, ({overlapping}) AS ambiguous "
+        f"FROM room_live_stats h LEFT JOIN `{archive}` a USING (room_id, date) "
+        f"WHERE {where} FOR UPDATE"
+    ), params)
+    keys, conflicts = [], []
+    for room, day, ambiguous in rows:
+        if ambiguous:
+            conflicts.append((room, day))
+        else:
+            keys.append((room, day))
+    if conflicts:
+        logger.error("[RoomLiveStats] 日指标可能重复，保留两侧 archive=%s count=%s sample=%s",
+                     archive, len(conflicts), conflicts[:10])
+    if not keys:
+        return 0
+
+    sums = ("duration", "invalid_live_seconds", *additive)
+    columns = ", ".join(("room_id", "date", *sums, "payer_count"))
+    assignments = [f"{col} = `{archive}`.{col} + incoming.{col}" for col in sums]
+    assignments.append(f"payer_count = GREATEST(`{archive}`.payer_count, incoming.payer_count)")
+    predicate = "(room_id, date) IN :keys"
+    copy = text(
+        f"INSERT INTO `{archive}` ({columns}) SELECT incoming.* FROM "
+        f"(SELECT {columns} FROM room_live_stats WHERE {predicate}) AS incoming "
+        f"ON DUPLICATE KEY UPDATE {', '.join(assignments)}"
+    ).bindparams(bindparam("keys", expanding=True))
+    delete = text(f"DELETE FROM room_live_stats WHERE {predicate}").bindparams(bindparam("keys", expanding=True))
+    for offset in range(0, len(keys), 500):
+        batch = {"keys": keys[offset:offset + 500]}
+        conn.execute(copy, batch)
+        conn.execute(delete, batch)
+    return len(keys)
+
+
 def add_daily_metrics(
     model,
     room_id: int,
@@ -133,6 +178,9 @@ def add_daily_metrics(
             _ = session.execute(stmt)
         else:
             table_name = ensure_room_live_stats_archive_table(month_code)
+            # Transfer the original day before adding a known, independent late event.
+            move_daily_stats(session, table_name, date_value, date_value + datetime.timedelta(days=1),
+                             room_id=room_id)
             _ = session.execute(
                 text(
                     f"INSERT INTO `{table_name}` "
