@@ -45,8 +45,10 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/123.0.0.0 Safari/537.36"
 )
-LIVE_STATUS_API = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
 ROOM_INFO_API = "https://api.live.bilibili.com/room/v1/Room/get_info"
+ROOM_INIT_API = "https://api.live.bilibili.com/room/v1/Room/room_init"
+LIVE_STATUS_API = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
+ROOM_BASE_INFO_API = "https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo"
 FANS_API = "https://api.live.bilibili.com/xlive/general-interface/v1/rank/getFansMembersRank"
 GUARD_API = "https://api.live.bilibili.com/xlive/general-interface/v1/guard/GuardActive"
 CONTRIBUTION_RANK_API = "https://api.live.bilibili.com/xlive/general-interface/v1/rank/queryContributionRank"
@@ -123,24 +125,71 @@ async def ensure_bili_ticket(force: bool = False) -> str:
     return ticket
 
 
-async def _fetch_room_info(room_id: int) -> dict | None:
+async def fetch_status_batch(ids: list[int], *, by_room: bool = False) -> tuple[bool, dict | None]:
+    """Return (received 412, rows). Only an explicit 412 enables the next polling tier."""
+    if by_room:
+        url = ROOM_BASE_INFO_API
+        params = [("req_biz", "web_room_componet"), *(("room_ids", str(room)) for room in ids)]
+    else:
+        url = LIVE_STATUS_API
+        params = [("uids[]", str(uid)) for uid in ids]
+    endpoint = url.rsplit("/", 1)[-1]
+    try:
+        async with runtime_state.aiohttp_session.get(
+            url, params=params, timeout=aiohttp.ClientTimeout(total=10),
+            headers={"User-Agent": USER_AGENT, "Referer": "https://live.bilibili.com"},
+        ) as response:
+            if response.status != 200:
+                logger.warning("[LiveStatus] %s HTTP %s count=%s", endpoint, response.status, len(ids))
+                return response.status == 412, None
+            payload = await response.json(content_type=None)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logger.warning("[LiveStatus] %s 请求失败 error=%s", endpoint, type(exc).__name__)
+        return False, None
+    if not isinstance(payload, dict):
+        return False, None
+    code = payload.get("code", 0)
+    if code != 0:
+        logger.warning("[LiveStatus] %s code=%s count=%s", endpoint, code, len(ids))
+        return code in (-412, 412), None
+    rows = payload.get("data")
+    if by_room and isinstance(rows, dict):
+        rows = rows.get("by_room_ids")
+    return False, rows if isinstance(rows, dict) else None
+
+
+async def _fetch_room_info(room_id: int, *, for_status: bool = False) -> dict | None:
     """Fetch room info without persisting a snapshot."""
+    return await _fetch_room_data(f"{ROOM_INFO_API}?room_id={room_id}", for_status=for_status)
+
+
+async def lookup_room_uid(room_id: int) -> int | None:
+    """Look up a missing UID without using a fallback status observation."""
+    data = await _fetch_room_data(f"{ROOM_INIT_API}?id={room_id}")
+    if not data or str(room_id) not in (str(data.get("room_id")), str(data.get("short_id"))):
+        return None
+    uid = data.get("uid")
+    return uid if type(uid) is int and uid > 0 else None
+
+
+async def _fetch_room_data(url: str, *, for_status: bool = False) -> dict | None:
     session = runtime_state.aiohttp_session
     if session is None:
         logger.error("[RoomInfo] aiohttp_session 未初始化")
         return None
     try:
-        async with session.get(f"{ROOM_INFO_API}?room_id={room_id}", timeout=aiohttp.ClientTimeout(total=5), headers={"User-Agent": USER_AGENT, "Referer": "https://live.bilibili.com"}) as response:
+        async with session.get(
+            url,
+            timeout=aiohttp.ClientTimeout(total=5),
+            headers={"User-Agent": USER_AGENT, "Referer": "https://live.bilibili.com"},
+            trace_request_ctx="live_status" if for_status else None,
+        ) as response:
             if response.status != 200:
-                logger.warning("[RoomInfo] 房间 %s get_info HTTP %s", room_id, response.status)
+                logger.warning("[RoomInfo] %s HTTP %s", url, response.status)
                 return None
-            try:
-                payload = await response.json(content_type=None)
-            except ContentTypeError:
-                logger.warning("[RoomInfo] 房间 %s get_info 返回非 JSON，前 200 字：%s", room_id, (await response.text())[:200])
-                return None
+            payload = await response.json(content_type=None)
     except Exception as exc:
-        logger.exception("[RoomInfo] 房间 %s 请求异常: %s", room_id, type(exc).__name__, exc_info=False)
+        logger.warning("[RoomInfo] %s 请求异常 error=%s", url, type(exc).__name__)
         return None
     if not isinstance(payload, dict) or payload.get("code", 0) != 0:
         return None
@@ -172,6 +221,13 @@ async def refresh_room_attention(room_id: int) -> int | None:
     return attention
 
 
+def remember_room_uid(room_id: int, uid: int) -> None:
+    if runtime_state.ROOM_UIDS.get(room_id) != uid:
+        runtime_state.ROOM_UIDS[room_id] = uid
+        room_uid_cache.remember(room_id, uid)
+        logger.info("[RoomInfo] room_id=%s uid=%s", room_id, uid)
+
+
 async def fetch_room_info_and_update(room_id: int, update_uid: bool) -> bool:
     """Persist attention after startup connections, and confirm a UID when requested."""
     if not update_uid:
@@ -190,9 +246,7 @@ async def fetch_room_info_and_update(room_id: int, update_uid: bool) -> bool:
     except (TypeError, ValueError):
         uid = 0
     if uid > 0:
-        runtime_state.ROOM_UIDS[room_id] = uid
-        room_uid_cache.remember(room_id, uid)
-        logger.info("[RoomInfo] room_id=%s uid=%s", room_id, uid)
+        remember_room_uid(room_id, uid)
     else:
         logger.warning("[RoomInfo] room_id=%s uid 获取失败，原始值=%r", room_id, uid_raw)
     return True

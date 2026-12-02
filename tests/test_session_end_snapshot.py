@@ -181,7 +181,7 @@ def test_normal_status_poll_starts_capture_before_grace_expiry(end_state, monkey
             return False
 
         async def json(self, **kwargs):
-            return {"data": {"456": {"live_status": 0}}}
+            return {"data": {"456": {"room_id": ROOM, "uid": 456, "live_status": 0}}}
 
     class Session:
         def get(self, *args, **kwargs):

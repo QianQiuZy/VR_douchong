@@ -185,10 +185,10 @@ def test_failed_websocket_handshake_is_cleared_when_next_handshake_succeeds(monk
     anyio.run(scenario)
 
 
-@pytest.mark.parametrize("mode", ["ok", "http", "business", "json", "body_timeout", "queue_timeout"])
+@pytest.mark.parametrize("mode", ["ok", "http", "status_http", "business", "json", "body_timeout", "queue_timeout"])
 def test_upstream_observation_includes_body_business_errors_and_queue_time(monkeypatch, mode):
     async def handler(request):
-        if mode == "http":
+        if mode in {"http", "status_http"}:
             return web.Response(status=503)
         if mode == "business":
             return web.json_response({"code": -101, "message": "synthetic-secret"})
@@ -208,7 +208,10 @@ def test_upstream_observation_includes_body_business_errors_and_queue_time(monke
             bilibili_gateway.init_session()
             async with runtime_state.aiohttp_session as session:
                 socket = None
-                if mode == "queue_timeout":
+                if mode == "status_http":
+                    monkeypatch.setattr(bilibili_gateway, "ROOM_INFO_API", str(server.make_url("/room/v1/Room/get_info")))
+                    assert await bilibili_gateway._fetch_room_info(42, for_status=True) is None
+                elif mode == "queue_timeout":
                     # A local long-lived response acquires the only slot.
                     session.connector._limit = 1
                     async def hold(request):
@@ -238,6 +241,9 @@ def test_upstream_observation_includes_body_business_errors_and_queue_time(monke
         result = health_events.events.snapshot()
         assert result["totals"]["upstream_api"] == int(mode != "ok")
         assert "synthetic-secret" not in json.dumps(result)
+        if mode in {"http", "status_http"}:
+            target = "room_status_detail" if mode == "status_http" else "room_info"
+            assert result["recent_events"][0]["target"] == target
         if mode == "queue_timeout":
             assert result["recent_events"][0]["queue_ms"] >= 40
         if mode == "business":

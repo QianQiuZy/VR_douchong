@@ -28,15 +28,8 @@ from . import (
 from .blivedm.clients.ws_base import InitError
 from .config import ATTENTION_DAILY_ROOM_SLEEP_SECONDS
 from .live_client import AuthenticatedLiveClient
-from .live_startup import (
-    STATUS_BATCH_INTERVAL_SECONDS,
-    STATUS_BATCH_SIZE,
-    LiveIdentityChecks,
-    StartupRooms,
-    reported_start,
-    status_batches,
-    status_room_uids,
-)
+from .live_startup import StartupRooms, reported_start
+from .live_status_polling import LiveStatusPoller
 from .metrics_runtime import checkpoint_session, record_concurrency, restore_session, retry_failed_buckets, start_session
 from .models import (
     Attention,
@@ -131,20 +124,9 @@ async def _wait_for_first_connection(room_id: int, start_lock: asyncio.Lock) -> 
         runtime_state.ROOMS_AWAITING_FIRST_AUTH.discard(room_id)
 
 
-async def _discover_startup_uids(startup: StartupRooms) -> None:
-    while True:
-        await init_uids_and_attention_once(max_rounds=1)
-        startup.uid_sweep_done = True
-        startup.changed.set()
-        if all(room in runtime_state.ROOM_UIDS for room in room_config.get_room_ids()):
-            return
-        await asyncio.sleep(3)
-
-
 async def run_clients_loop() -> None:
     startup = StartupRooms()
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(_discover_startup_uids(startup))
         tasks.create_task(monitor_all_rooms_status(startup))
         await startup.connect(start_client, _wait_for_first_connection, STARTUP_AUTH_WAIT_SECONDS)
 
@@ -540,7 +522,7 @@ def _restore_offline_room(room_id: int, now: datetime.datetime) -> None:
 
 
 def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool:
-    """Finish the lifecycle transition before an initial WebSocket can receive events."""
+    """Apply a confirmed room detail observation to the live session and current report."""
     from . import room_lifecycle
 
     locked_until = runtime_state.LOCKED_ROOM_UNTIL.get(room_id)
@@ -564,6 +546,9 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             runtime_state.LIVE_INFO[room_id]["live_time"] = start.strftime("%Y-%m-%d %H:%M:%S")
             changed = False
     if status == 1 and start is None:
+        runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
+        if room_id not in runtime_state.FORCED_OFFLINE_AT and isinstance(info.get("title"), str):
+            runtime_state.LIVE_INFO.setdefault(room_id, {})["title"] = info["title"]
         return False
     restored_same = False
     if status == 1 and (previous != 1 or changed):
@@ -608,14 +593,16 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             segment_start = runtime_state.STREAM_STARTS[room_id]
             logger.info("[%s] 直播间开播，开播时间%s", room_id, segment_start.isoformat(sep=" ", timespec="seconds"))
         runtime_state.RECOVERING_ROOMS.discard(room_id)
-        runtime_state.LIVE_INFO.setdefault(room_id, {}).update({"live_time": start.strftime("%Y-%m-%d %H:%M:%S"), "title": info.get("title") or ""})
     elif status != 1:
         if room_id in runtime_state.RECOVERING_ROOMS:
             _restore_offline_room(room_id, now)
             runtime_state.RECOVERING_ROOMS.discard(room_id)
         elif previous == 1:
             room_lifecycle.defer_live_session_finish(room_id, now, lifecycle_dependencies())
-        runtime_state.LIVE_INFO.setdefault(room_id, {}).update({"live_time": "0000-00-00 00:00:00", "title": ""})
+    live_info = runtime_state.LIVE_INFO.setdefault(room_id, {})
+    live_info["live_time"] = start.strftime("%Y-%m-%d %H:%M:%S") if start is not None else "0000-00-00 00:00:00"
+    if isinstance(info.get("title"), str):
+        live_info["title"] = info["title"]
     if status == 1:
         runtime_state.SESSION_ATTRIBUTION_PAUSED.discard(room_id)
     if status == 1 and not restored_same and room_id in runtime_state.CURRENT_SESSIONS:
@@ -624,87 +611,79 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
     return True
 
 
-async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
+def _status_uid(room_id: int, info: dict) -> int | None:
+    if str(room_id) not in (str(info.get("room_id")), str(info.get("short_id"))):
+        return None
+    try:
+        uid = int(str(info.get("uid")))
+    except ValueError:
+        return None
+    if uid > 0 and runtime_state.ROOM_UIDS.get(room_id, uid) == uid:
+        return uid
+    return None
+
+
+def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms | None,
+                         pending_starts: dict[int, datetime.datetime], *, detail: bool) -> None:
     from . import room_lifecycle
 
-    checks = LiveIdentityChecks()
-    inventory_needed = startup is not None
-
-    def apply(room, uid, info, now):
-        if runtime_state.ROOM_UIDS.get(room) != uid:
-            return False
-        if info is None and room in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-            return False
-        if startup is not None:
-            startup.observed.pop(room, None)
-        try:
-            if info is not None and not _apply_room_status(room, info, now):
-                return False
-        except Exception as exc:
-            logger.error("[LiveStatus] 房间状态处理失败 room_id=%s error=%s", room, type(exc).__name__)
-            return False
-        if startup is not None:
-            startup.observed[room] = uid
-            startup.changed.set()
-        return True
-
-    async def verify(room, uid, info):
-        detail = await checks.lookup(room, uid, info)
-        if detail is not None and room in room_config.get_room_ids() and apply(room, uid, detail, _now()):
-            awaiting_identity.discard(room)
-
-    while True:
-        poll_delay = 3
-        if startup is not None and startup.finished:
-            startup = None
-        if runtime_state.aiohttp_session is not None:
-            if inventory_needed:
-                try:
-                    open_rooms = LiveSession.open_room_ids(room_config.get_room_ids())
-                except SQLAlchemyError as exc:
-                    logger.warning("[LiveStatus] 读取未结束场次失败 error=%s", type(exc).__name__)
-                    await asyncio.sleep(3)
-                    continue
-                runtime_state.RECOVERING_ROOMS.update(open_rooms)
-                runtime_state.SESSION_ATTRIBUTION_PAUSED.update(open_rooms)
-                inventory_needed = False
-            rooms = status_room_uids()
-            polled_uids = set(rooms.values())
-            if polled_uids:
-                poll_delay = 30 if len(polled_uids) <= STATUS_BATCH_SIZE else STATUS_BATCH_INTERVAL_SECONDS
-            awaiting_identity: set[int] = set()
-            async with asyncio.TaskGroup() as details:
-                async for batch in status_batches(rooms):
-                    now = _now()
-                    configured = set(room_config.get_room_ids())
-                    for room, (uid, info) in batch.items():
-                        if room not in configured or runtime_state.ROOM_UIDS.get(room) != uid:
-                            continue
-                        if info is not None and (not isinstance(info, dict) or str(info.get("live_status")) not in {"0", "1", "2"}):
-                            continue
-                        if info is None and room in runtime_state.RECOVERING_ROOMS:
-                            details.create_task(verify(room, uid, None))
-                            continue
-                        if info is not None and checks.needs_lookup(room, uid, info, now):
-                            awaiting_identity.add(room)
-                            if startup is not None:
-                                startup.observed.pop(room, None)
-                            start = reported_start(info, now)
-                            segment = runtime_state.STREAM_STARTS.get(room)
-                            if start is None or segment is None or start >= segment:
-                                runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room)
-                            details.create_task(verify(room, uid, info))
-                        elif apply(room, uid, info, now) and startup is not None:
-                            if runtime_state.LAST_STATUS.get(room) == 1 and room not in runtime_state.ROOM_CLIENTS:
-                                await asyncio.sleep(0)
-            try:
-                room_lifecycle.finish_expired_live_sessions(_now(), lifecycle_dependencies(), awaiting_identity=awaiting_identity)
-            except Exception:
-                logger.exception("[LiveStatus] 结算待结束场次失败")
-            if startup is not None:
-                startup.checked_uids = polled_uids
+    if room_id not in room_config.get_room_ids():
+        return  # The room was removed while the request was in flight.
+    now = _now()
+    if isinstance(info, dict) and _status_uid(room_id, info) is not None:
+        status = str(info.get("live_status"))
+        if status in {"0", "1", "2"}:
+            if startup is not None and not startup.finished:
+                if status == "1":
+                    startup.live_rooms.add(room_id)
+                else:
+                    startup.live_rooms.discard(room_id)
                 startup.changed.set()
-        await asyncio.sleep(poll_delay)
+            if (not detail and status == "1" and runtime_state.LAST_STATUS.get(room_id) == 1
+                    and room_id not in runtime_state.LOCKED_ROOM_UNTIL):
+                start = reported_start(info, now)
+                segment = runtime_state.STREAM_STARTS.get(room_id)
+                previous = runtime_state.LIVE_INFO.get(room_id, {}).get("live_time")
+                if (start and segment and start > segment and previous and start.strftime("%Y-%m-%d %H:%M:%S") > previous
+                        and pending_starts.get(room_id) != start):
+                    # A single changed batch timestamp must not split a running session.
+                    pending_starts[room_id] = start
+                    runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
+                    return
+            pending_starts.pop(room_id, None)
+            if not _apply_room_status(room_id, info, now):
+                return  # An ambiguous restart must not expire the previous session.
+    if room_id in runtime_state.PENDING_SESSION_ENDS:
+        room_lifecycle.finish_expired_live_session(room_id, now, lifecycle_dependencies())
+
+
+async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
+    while True:
+        if runtime_state.aiohttp_session is None:
+            await asyncio.sleep(1)
+            continue
+        if startup is not None and not startup.inventory_ready.is_set():
+            try:
+                open_rooms = LiveSession.open_room_ids(room_config.get_room_ids())
+            except SQLAlchemyError as exc:
+                logger.warning("[LiveStatus] 读取未结束场次失败 error=%s", type(exc).__name__)
+                await asyncio.sleep(3)
+                continue
+            runtime_state.RECOVERING_ROOMS.update(open_rooms)
+            runtime_state.SESSION_ATTRIBUTION_PAUSED.update(open_rooms)
+            startup.inventory_ready.set()
+
+        break
+
+    pending_starts = {}
+
+    def observe(room_id, info, detail):
+        try:
+            _observe_room_status(room_id, info, startup, pending_starts, detail=detail)
+        except Exception as exc:
+            logger.error("[LiveStatus] 房间状态处理失败 room_id=%s error=%s", room_id, type(exc).__name__)
+
+    await LiveStatusPoller(observe).run()
 
 
 def _record_stream_segment(room_id: int, end_dt: datetime.datetime) -> str | None:

@@ -127,6 +127,7 @@ def test_status_poll_only_starts_session_after_room_lock_expires(lock_state, mon
     runtime_state.LAST_STATUS[room] = 0
     runtime_state.LOCKED_ROOM_UNTIL[room] = int(now.timestamp()) + (1 if locked else 0)
     started = []
+    startup = monitoring_jobs.StartupRooms()
 
     class Response:
         status = 200
@@ -138,7 +139,7 @@ def test_status_poll_only_starts_session_after_room_lock_expires(lock_state, mon
             return False
 
         async def json(self, **kwargs):
-            return {"data": {"1": {"live_status": 1, "title": "new live", "live_time": int(now.timestamp())}}}
+            return {"data": {"1": {"room_id": room, "uid": 1, "live_status": 1, "title": "new live", "live_time": int(now.timestamp())}}}
 
     class Session:
         def get(self, *args, **kwargs):
@@ -149,17 +150,19 @@ def test_status_poll_only_starts_session_after_room_lock_expires(lock_state, mon
 
     monkeypatch.setattr(runtime_state, "aiohttp_session", Session())
     monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [room])
+    monkeypatch.setattr(monitoring_jobs.LiveSession, "open_room_ids", lambda rooms: set())
     monkeypatch.setattr(monitoring_jobs, "_now", lambda: now)
     monkeypatch.setattr(monitoring_jobs.LiveSession, "start_session", lambda *args: started.append(args) or 123)
     monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", stop_after_poll)
 
     # When: one real status-monitor iteration runs.
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(monitoring_jobs.monitor_all_rooms_status())
+        asyncio.run(monitoring_jobs.monitor_all_rooms_status(startup))
 
     # Then: stale live status cannot resurrect a locked session; expiry permits a new broadcast.
     assert len(started) == (0 if locked else 1)
     assert runtime_state.LAST_STATUS[room] == (0 if locked else 1)
+    assert startup.is_live(room) == (not locked)
 
 
 def test_inflight_concurrency_response_does_not_revive_ended_session(lock_state, monkeypatch):

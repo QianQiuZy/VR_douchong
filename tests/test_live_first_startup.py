@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -8,7 +9,6 @@ import anyio
 import pytest
 
 from app import bilibili_gateway, bootstrap, metrics_runtime, monitoring_jobs, runtime_state
-from app.live_startup import status_batches
 from app.blivedm.clients.ws_base import InitError
 
 
@@ -28,253 +28,171 @@ def isolate_startup(monkeypatch):
     monkeypatch.setattr(runtime_state, "aiohttp_session", object())
 
 
-@pytest.mark.parametrize("offline_status", [0, 2])
-def test_offline_rooms_start_only_after_all_live_rooms_authenticate(monkeypatch: pytest.MonkeyPatch, offline_status: int) -> None:
-    # Given: numeric room order puts an offline room before two live rooms.
-    started: list[int] = []
-    authenticated: list[int] = []
-    offline_observations: list[list[int]] = []
+@pytest.mark.parametrize(("offline_status", "live_time"), [
+    (0, "2017-07-14 10:40:00"), (2, "2017-07-14 10:40:00"), (0, None),
+])
+def test_poll_and_connections_run_together_and_newly_live_room_gets_next_slot(monkeypatch, offline_status, live_time):
+    async def scenario():
+        first_request = asyncio.Event()
+        first_connected = asyncio.Event()
+        live_observed = asyncio.Event()
+        authenticated = []
+        started = []
+        rooms = [10, 20, 30, 40]
+        monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: rooms)
+        monkeypatch.setattr(runtime_state, "ROOM_UIDS", {r: r for r in rooms})
+        monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {})
 
-    class Response:
-        status = 200
+        async def fetch(uids):
+            first_request.set()
+            await first_connected.wait()
+            return False, {str(room): {"room_id": room, "uid": room, "live_status": 1 if room == 30 else offline_status,
+                                       "live_time": live_time, "title": f"room {room}"} for room in uids}
 
-        def raise_for_status(self) -> None:
-            return None
+        async def start(room):
+            assert first_request.is_set()
+            started.append(room)
+            async def authenticate():
+                authenticated.append(room)
+            runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(wait_connected=authenticate)
+            if room == 10:
+                first_connected.set()
+            if room == 20:
+                assert 30 in authenticated
 
-        async def __aenter__(self):
-            return self
+        async def wait(seconds):
+            if seconds == 3 and started == [10]:
+                await live_observed.wait()
+            elif seconds == 30 and runtime_state.LIVE_INFO.get(30, {}).get("title"):
+                live_observed.set()
+            await anyio.lowlevel.checkpoint()
 
-        async def __aexit__(self, *args):
-            return False
-
-        async def json(self, **kwargs):
-            return {"code": 0, "data": {"1": {"live_status": offline_status}, "2": {"live_status": 1, "live_time": 1500000000}, "3": {"live_status": 1, "live_time": 1500000000}}}
-
-    class Session:
-        calls = 0
-
-        def get(self, *args, **kwargs):
-            self.calls += 1
-            return Response()
-
-    class Client:
-        def __init__(self, room_id: int) -> None:
-            self.room_id = room_id
-
-        async def wait_connected(self) -> None:
-            authenticated.append(self.room_id)
-
-    clients: dict[int, Client] = {}
-
-    async def start(room_id: int) -> None:
-        if room_id in (20, 30):
-            assert runtime_state.LAST_STATUS[room_id] == 1
-            assert runtime_state.CURRENT_SESSIONS[room_id] == room_id
-        started.append(room_id)
-        clients[room_id] = Client(room_id)
-        if room_id == 10:
-            offline_observations.append(list(authenticated))
-
-    async def stagger(_seconds: float) -> None:
-        if _seconds and asyncio.current_task().get_coro().__name__ == "monitor_all_rooms_status":
-            await asyncio.Event().wait()
-        await anyio.lowlevel.checkpoint()
-
-    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [10, 20, 30])
-    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {10: 1, 20: 2, 30: 3})
-    monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", clients)
-    monkeypatch.setattr(runtime_state, "LAST_STATUS", {10: 0, 20: 0, 30: 0})
-    monkeypatch.setattr(runtime_state, "aiohttp_session", Session())
-    monkeypatch.setattr(monitoring_jobs, "start_client", start)
-    monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", stagger)
-
-    # When: the real startup connection loop runs.
-    async def run():
+        monkeypatch.setattr(bilibili_gateway, "fetch_status_batch", fetch)
+        monkeypatch.setattr(monitoring_jobs, "start_client", start)
+        monkeypatch.setattr(asyncio, "sleep", wait)
         with anyio.fail_after(2):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(monitoring_jobs.run_clients_loop)
                 await runtime_state.STARTUP_ATTENTION_READY.wait()
+                assert started == [10, 30, 20, 40]
+                assert sorted(authenticated) == rooms
+                expected = {10: 0, 20: 0, 40: 0}
+                if live_time:
+                    expected[30] = 1
+                else:
+                    assert runtime_state.event_session(30) is None
+                assert runtime_state.LAST_STATUS == expected
+                assert runtime_state.LIVE_INFO[30]["title"] == "room 30"
                 tasks.cancel_scope.cancel()
-
-    anyio.run(run)
-
-    # Then: both live clients authenticate before any offline client starts.
-    assert started == [20, 30, 10]
-    assert offline_observations == [[20, 30]]
-    assert runtime_state.LAST_STATUS == {10: 0, 20: 1, 30: 1}
-    assert runtime_state.aiohttp_session.calls == 1
+    asyncio.run(scenario())
 
 
-def test_status_snapshot_handles_missing_rooms_and_multiple_batches(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Given: over 100 requested UIDs, and inactive/no-room entries omitted by the API.
-    batch_sizes: list[int] = []
-
-    class Response:
-        status = 200
-
-        def __init__(self, uids: list[int]) -> None:
-            self.uids = uids
-
-        def raise_for_status(self) -> None:
-            return None
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def json(self, **kwargs):
-            return {"code": 0, "data": {str(uid): {"live_status": 1, "live_time": 1500000000} for uid in self.uids[:100] if uid in {1, 101, 125}}}
-
-    class Session:
-        def get(self, url, *, params, **kwargs):
-            uids = [int(value) for _key, value in params]
-            batch_sizes.append(len(uids))
-            return Response(uids)
-
-    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: list(range(1, 126)))
-    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {room: room for room in range(1, 126)})
-    monkeypatch.setattr(runtime_state, "aiohttp_session", Session())
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-
-    # When: the real startup snapshot requests the full room list.
-    async def collect():
-        return {room async for batch in status_batches() for room, (_, info) in batch.items() if info}
-
-    live_rooms = anyio.run(collect)
-
-    # Then: missing inactive entries do not block startup or hide later live rooms.
-    assert live_rooms == {1, 101, 125}
-    assert batch_sizes == [100, 25]
-
-
-@pytest.mark.parametrize(("uid_count", "batch_sizes", "delay"), [
-    (99, [99], 30), (100, [100], 30), (101, [100, 1], 15), (201, [100, 100, 1], 15),
-])
-def test_status_requests_wait_between_batches_and_rounds(monkeypatch, uid_count, batch_sizes, delay):
-    rooms = list(range(1, uid_count + 1))
-    # Include a second room for UID 1, an unresolved room, and a stale unconfigured UID.
-    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [*rooms, -1, -2])
-    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {**{r: r for r in rooms}, -1: 1, -3: 999})
+def test_detail_fallback_polls_one_room_at_a_time_including_failures_and_round_boundary(monkeypatch):
+    rooms = [10, 20, 30]
     events = []
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: rooms)
+    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {r: r for r in rooms})
 
     @asynccontextmanager
-    async def get(url, *, params, **kwargs):
-        assert url == bilibili_gateway.LIVE_STATUS_API
-        events.append(("request", len(params)))
-        if len(events) == 1:
+    async def get(url, *, trace_request_ctx, **kwargs):
+        assert trace_request_ctx == "live_status"
+        room = int(url.split("room_id=")[1])
+        assert url == f"https://api.live.bilibili.com/room/v1/Room/get_info?room_id={room}"
+        events.append(room)
+        if room == 20:
             raise TimeoutError
-        yield SimpleNamespace(status=200, json=AsyncMock(return_value={"data": {}}))
-
-    expected = []
-    for size in [*batch_sizes, batch_sizes[0]]:
-        expected.extend([("request", size), ("wait", delay)])
+        payload = {"code": 0, "data": {"room_id": room, "uid": room, "live_status": 1 if room == 10 else 2,
+                   "live_time": "2017-07-14 10:40:00", "title": f"title {len(events)}"}}
+        yield SimpleNamespace(status=200, json=AsyncMock(return_value=payload))
 
     async def wait(seconds):
         events.append(("wait", seconds))
-        if len(events) >= len(expected):
+        if len(events) == 8:
             raise asyncio.CancelledError
 
     monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=get))
     monkeypatch.setattr(asyncio, "sleep", wait)
+    poller = monitoring_jobs.LiveStatusPoller(
+        lambda room, info, detail: monitoring_jobs._observe_room_status(room, info, None, {}, detail=detail)
+    )
+    poller.detail.add(rooms)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(monitoring_jobs.monitor_all_rooms_status())
-    assert events == expected
+        asyncio.run(poller.poll_details())
+    assert events == [10, ("wait", 1), 20, ("wait", 1), 30, ("wait", 1), 10, ("wait", 1)]
+    assert runtime_state.LAST_STATUS == {10: 1, 30: 0}
+    assert runtime_state.LIVE_INFO[10]["title"] == "title 7"
+    assert runtime_state.LIVE_INFO[30]["title"] == "title 5"
 
 
-def test_startup_waits_for_uid_and_all_auth_replies_before_refreshing_attention(monkeypatch, tmp_path):
+def test_startup_uses_connection_uid_and_waits_for_auth_before_refreshing_attention(monkeypatch, tmp_path):
     cache = tmp_path / "psp_rooms.uids.json"
     cache.write_text('{"10": 100, "20": false, "99": 990}', encoding="utf-8")
     monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "psp_rooms.json"))
-    monkeypatch.setattr(runtime_state, "STARTUP_ATTENTION_READY", asyncio.Event())
     monkeypatch.setattr(runtime_state, "ROOM_UIDS", {})
     monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {})
     monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [10, 20])
 
     async def scenario():
-        offline_waiting = anyio.Event()
-        offline_authenticated = anyio.Event()
-        refresh_finished = anyio.Event()
-        requested = []
-        saved = []
-        started = []
+        waiting = asyncio.Event()
+        authenticated = asyncio.Event()
+        sweep_complete = asyncio.Event()
+        refresh_finished = asyncio.Event()
+        status_requests, other_requests, saved = [], [], []
 
-        cached_started = asyncio.Event()
+        async def batch(uids):
+            if sweep_complete.is_set():
+                await asyncio.Event().wait()
+            status_requests.append(uids)
+            if 200 in uids:
+                sweep_complete.set()
+            return False, {str(uid): {"room_id": uid // 10, "uid": uid, "live_status": 0} for uid in uids}
 
-        async def fetch(room_id):
-            requested.append(room_id)
-            if requested == [20]:
-                return None
-            if room_id == 20:
-                await cached_started.wait()
-            return {"uid": 200 if room_id == 20 else 999, "attention": room_id * 100}
+        async def fetch(room):
+            other_requests.append(room)
+            return {"room_id": room, "uid": room * 10, "live_status": 0, "attention": room * 100}
 
-        def save(room_id, *, attention):
-            saved.append((room_id, attention))
-            if room_id == 20:
+        async def start(room):
+            async def authenticate():
+                if room == 20:
+                    waiting.set()
+                    await authenticated.wait()
+            runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(wait_connected=authenticate, room_owner_uid=room * 10)
+
+        def save(room, *, attention):
+            saved.append((room, attention))
+            if room == 20:
                 refresh_finished.set()
 
-        async def status(_rooms):
-            yield {room: (uid, {"live_status": int(room == 10), "live_time": int(monitoring_jobs._now().timestamp())})
-                   for room, uid in runtime_state.ROOM_UIDS.items()}
-
-        class Client:
-            def __init__(self, room_id):
-                self.room_id = room_id
-
-            async def wait_connected(self):
-                if self.room_id == 20:
-                    offline_waiting.set()
-                    await offline_authenticated.wait()
-
-        async def start(room_id):
-            started.append(room_id)
-            if room_id == 10:
-                cached_started.set()
-            runtime_state.ROOM_CLIENTS[room_id] = Client(room_id)
-
-        async def sleep(_seconds):
+        async def tick(seconds):
             await anyio.lowlevel.checkpoint()
 
         monkeypatch.setattr(bilibili_gateway, "_fetch_room_info", fetch)
+        monkeypatch.setattr(bilibili_gateway, "fetch_status_batch", batch)
         monkeypatch.setattr(bilibili_gateway.RoomInfo, "upsert", save)
         monkeypatch.setattr(bilibili_gateway, "fetch_guard_counts", AsyncMock(return_value=None))
         monkeypatch.setattr(bilibili_gateway, "fetch_fans_count", AsyncMock(return_value=None))
-        monkeypatch.setattr(monitoring_jobs, "status_batches", status)
         monkeypatch.setattr(monitoring_jobs, "start_client", start)
-        monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", sleep)
-
-        # The cached live room was already on air before the process restart.
-        monkeypatch.setattr(monitoring_jobs.LiveSession, "find_open_session", lambda room, **kw: (1, monitoring_jobs._now()))
-        monkeypatch.setattr(monitoring_jobs, "restore_session", lambda *_: None)
+        monkeypatch.setattr(asyncio, "sleep", tick)
         monitoring_jobs.load_cached_room_uids()
-        await monitoring_jobs.init_uids_and_attention_once(max_rounds=1)
         assert runtime_state.ROOM_UIDS == {10: 100}
-        assert started == []
-
         with anyio.fail_after(2):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(bootstrap._run_clients_and_attention, runtime_state.STARTUP_ATTENTION_READY)
-                await offline_waiting.wait()
-                assert started == [10, 20]
-                assert requested == [20, 20]
-                assert saved == []
+                await waiting.wait()
+                await sweep_complete.wait()
+                assert status_requests[0] == [100]
+                assert status_requests[-1] == [100, 200]
+                assert other_requests == saved == []
                 assert json.loads(cache.read_text(encoding="utf-8")) == {"10": 100, "20": 200, "99": 990}
-
                 assert not await bilibili_gateway.fetch_room_info_and_update(10, update_uid=False)
                 snapshot = runtime_state.SessionEndSnapshot(10, 1, monitoring_jobs._now())
                 await monitoring_jobs.capture_end_snapshot(snapshot)
                 assert snapshot.attention is None
-                assert requested == [20, 20]
-
-                offline_authenticated.set()
+                authenticated.set()
                 await refresh_finished.wait()
-                assert requested == [20, 20, 10, 20]
+                assert other_requests == [10, 20]
                 assert saved == [(10, 1000), (20, 2000)]
-                assert runtime_state.ROOM_UIDS == {10: 100, 20: 200}
                 tasks.cancel_scope.cancel()
-
     anyio.run(scenario)
 
 
@@ -335,6 +253,10 @@ def test_startup_timeout_releases_healthy_rooms_and_keeps_retrying(monkeypatch):
             runtime_state.ROOM_CLIENTS[room_id] = Client(room_id, room_id not in started)
             started.append(room_id)
 
+        async def batch(uids):
+            return False, {str(room): {"room_id": room, "uid": room, "live_status": int(room in (10, 20)),
+                                       "live_time": 1500000000} for room in uids}
+
         async def fetch(room_id):
             requested.append(room_id)
             return {10: {"attention": 17}, 20: {"attention": 123}, 30: {"attention": 0}, 40: {}}[room_id]
@@ -356,14 +278,11 @@ def test_startup_timeout_releases_healthy_rooms_and_keeps_retrying(monkeypatch):
         monkeypatch.setattr(runtime_state, "ATTENTION_QUEUE", attention_queue)
         monkeypatch.setattr(runtime_state, "DAILY_ATTENTION_QUEUE", daily_queue)
         monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [10, 20, 30, 40])
-        async def statuses(_rooms):
-            yield {rid: (rid, {"live_status": int(rid in (10, 20)), "live_time": 1500000000}) for rid in (10, 20, 30, 40)}
-
-        monkeypatch.setattr(monitoring_jobs, "status_batches", statuses)
         monkeypatch.setattr(monitoring_jobs, "STARTUP_AUTH_WAIT_SECONDS", 0.05)
         monkeypatch.setattr(monitoring_jobs, "start_client", start)
         monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", stagger)
         monkeypatch.setattr(monitoring_jobs, "refresh_attention_scheduler", refresh)
+        monkeypatch.setattr(bilibili_gateway, "fetch_status_batch", batch)
         monkeypatch.setattr(bilibili_gateway, "_fetch_room_info", fetch)
         monkeypatch.setattr(bilibili_gateway.RoomInfo, "upsert", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(monitoring_jobs.LiveSession, "update_start_attention", lambda *args: start_snapshots.append(args))
@@ -395,167 +314,125 @@ def test_startup_timeout_releases_healthy_rooms_and_keeps_retrying(monkeypatch):
     anyio.run(scenario)
 
 
-def test_newly_live_room_takes_next_slot_while_status_batch_is_retried(monkeypatch):
+def test_invalid_room_identity_and_ambiguous_start_do_not_affect_siblings(monkeypatch):
+    from app.live_startup import StartupRooms
+
+    startup = StartupRooms()
+    requested = []
+    results = {
+        1: {"uid": 10, "room_id": 1, "live_status": 1},
+        2: {"uid": 999, "room_id": 2, "live_status": 0},
+        3: {"uid": 30, "room_id": 999, "short_id": 3, "live_status": 1, "live_time": 1500000000},
+        4: {"uid": 40, "room_id": 444, "live_status": 0},
+    }
+
+    async def fetch(uids):
+        requested.extend(uids)
+        return False, {str(room * 10): row for room, row in results.items()}
+
+    async def tick(seconds):
+        if len(requested) == 4:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(monitoring_jobs.LiveSession, "open_room_ids", lambda rooms: {2})
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: list(results))
+    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {room: room * 10 for room in results})
+    monkeypatch.setattr(bilibili_gateway, "fetch_status_batch", fetch)
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(monitoring_jobs.monitor_all_rooms_status(startup))
+    assert requested == [10, 20, 30, 40]
+    assert runtime_state.LAST_STATUS == {3: 1}
+    assert runtime_state.SESSION_ATTRIBUTION_PAUSED == {1, 2}
+    assert runtime_state.RECOVERING_ROOMS == {2}
+    assert runtime_state.event_session(3) == 3
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_later_batch_start_waits_for_confirmation_before_splitting_a_session(monkeypatch, detail):
+    room = 123
+    start = datetime.datetime.fromtimestamp(1500000000)
+    later = start + datetime.timedelta(hours=1)
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [room])
+    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {room: 42})
+    runtime_state.LAST_STATUS[room] = 1
+    runtime_state.STREAM_STARTS[room] = start
+    runtime_state.LIVE_INFO[room] = {"live_time": start.strftime("%Y-%m-%d %H:%M:%S")}
+    new_info = {"room_id": room, "uid": 42, "live_status": 1, "live_time": int(later.timestamp())}
+    applied, candidates = [], {}
+    monkeypatch.setattr(monitoring_jobs, "_now", lambda: later)
+    monkeypatch.setattr(monitoring_jobs, "_apply_room_status", lambda r, info, now: applied.append(info) or True)
+    monitoring_jobs._observe_room_status(room, new_info, None, candidates, detail=detail)
+    if not detail:
+        assert not applied
+        assert room in runtime_state.SESSION_ATTRIBUTION_PAUSED
+        monitoring_jobs._observe_room_status(room, new_info, None, candidates, detail=False)
+    assert applied == [new_info]
+    assert not candidates
+
+
+@pytest.mark.parametrize("failure", ["timeout", "http", "invalid_data", "api_error"])
+def test_startup_connects_during_status_outage_and_recovers_without_reconnecting(monkeypatch, failure):
     async def scenario():
-        first_started = asyncio.Event()
-        reprioritized = asyncio.Event()
-        ready = runtime_state.STARTUP_ATTENTION_READY
-        started = []
-        attempts = []
-        # Room 101 belongs to another HTTP batch. All other rooms omitted by
-        # a successful response remain eligible as ordinary offline candidates.
-        rooms = list(range(1, 102))
-        monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: rooms)
-        monkeypatch.setattr(runtime_state, "ROOM_UIDS", {r: r for r in rooms})
-        monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {})
+        allow_retry = asyncio.Event()
+        recovered = asyncio.Event()
+        started, authenticated = [], []
 
-        class Response:
-            def __init__(self, uids):
-                self.uids = uids
-                self.status = 503 if 101 in uids and 101 not in attempts else 200
-                attempts.append(uids[0])
+        polled = []
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            async def json(self, **kwargs):
-                if self.uids == [101]:
-                    return {"data": {"101": {"live_status": 1, "live_time": 1500000000}}}
-                return {"data": {"1": {"live_status": 1, "live_time": 1500000000}, "99": {"live_status": int(first_started.is_set()), "live_time": 1500000000}}}
-
-        class Session:
-            def get(self, url, *, params, **kwargs):
-                return Response([int(uid) for _, uid in params])
-
-        class Client:
-            async def wait_connected(self):
-                pass
+        @asynccontextmanager
+        async def get(url, **kwargs):
+            assert url == bilibili_gateway.LIVE_STATUS_API
+            assert kwargs["params"] == [("uids[]", "2"), ("uids[]", "1")]
+            polled.append(url)
+            if allow_retry.is_set():
+                payload = {"data": {str(room // 10): {"uid": room // 10, "room_id": room, "live_status": int(room == 10),
+                                                      "live_time": 1500000000} for room in (20, 10)}}
+                status = 200
+            elif failure == "timeout":
+                raise TimeoutError
+            else:
+                status = 503 if failure == "http" else 200
+                payload = {"code": -1, "data": {}} if failure == "api_error" else {"data": []}
+            yield SimpleNamespace(status=status, json=AsyncMock(return_value=payload))
 
         async def start(room):
             started.append(room)
-            runtime_state.ROOM_CLIENTS[room] = Client()
-            if room == 1:
-                first_started.set()
-            if room == 101:
-                reprioritized.set()
+            async def wait_connected():
+                authenticated.append(room)
+            runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(wait_connected=wait_connected)
 
-        async def sleep(seconds):
-            if asyncio.current_task().get_coro().__name__ == "monitor_all_rooms_status":
-                if seconds:
-                    await first_started.wait()
-            elif started == [1] and attempts.count(101) < 2:
-                while attempts.count(101) < 2:
-                    await anyio.lowlevel.checkpoint()
-            await anyio.lowlevel.checkpoint()
+        async def tick(seconds):
+            if seconds == 30 and polled:
+                if allow_retry.is_set():
+                    recovered.set()
+                    await asyncio.Event().wait()
+                await allow_retry.wait()
+            else:
+                await anyio.lowlevel.checkpoint()
 
-        monkeypatch.setattr(runtime_state, "aiohttp_session", Session())
-        monkeypatch.setattr(monitoring_jobs, "start_client", start)
-        monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", sleep)
-        with anyio.fail_after(2):
-            async with anyio.create_task_group() as tasks:
-                tasks.start_soon(monitoring_jobs.run_clients_loop)
-                await reprioritized.wait()
-                await ready.wait()
-                tasks.cancel_scope.cancel()
-        assert started[:4] == [1, 99, 101, 2]
-        assert len(set(started)) == len(started) == 101
-        assert attempts[:4] == [1, 101, 1, 101]
-
-    anyio.run(scenario)
-
-
-def test_ambiguous_rooms_do_not_block_siblings_or_admit_events(monkeypatch):
-    from app.live_startup import StartupRooms
-
-    async def scenario():
-        startup = StartupRooms()
-        fetch_started = asyncio.Event()
-        release = asyncio.Event()
-        start = 1500000000
-        checked = []
-
-        async def batches(_rooms):
-            yield {1: (10, {"live_status": 1}), 2: (20, None),
-                   3: (30, {"live_status": 1, "live_time": start})}
-            await fetch_started.wait()
-            assert startup.observed == {3: 30}
-            assert runtime_state.event_session(3) == 3
-            assert runtime_state.RECOVERING_ROOMS == {2}
-            release.set()
-
-        async def detail(room):
-            checked.append(room)
-            fetch_started.set()
-            await release.wait()
-            if room == 2:
-                return {"room_id": 2, "uid": 999, "live_status": 0}
-            return {"room_id": 1, "uid": 10, "live_status": 1, "live_time": "2017-07-14 10:40:00"}
-
-        async def stop(_):
-            if release.is_set():
-                raise asyncio.CancelledError
-            await anyio.lowlevel.checkpoint()
-
-        monkeypatch.setattr(monitoring_jobs.LiveSession, "open_room_ids", lambda rooms: {2})
-        monkeypatch.setattr(monitoring_jobs, "status_batches", batches)
-        monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [1, 2, 3])
-        monkeypatch.setattr(runtime_state, "ROOM_UIDS", {1: 10, 2: 20, 3: 30})
-        monkeypatch.setattr(bilibili_gateway, "_fetch_room_info", detail)
-        monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", stop)
-        with pytest.raises(asyncio.CancelledError):
-            await monitoring_jobs.monitor_all_rooms_status(startup)
-        assert sorted(checked) == [1, 2]
-        assert startup.observed == {1: 10, 3: 30}
-        assert runtime_state.event_session(2) is None
-        assert runtime_state.RECOVERING_ROOMS == {2}
-
-    asyncio.run(scenario())
-
-
-def test_startup_retries_unavailable_status_before_connecting(monkeypatch):
-    from types import SimpleNamespace
-
-    class RetriedBatch:
-        status = 200
-        calls = 0
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def json(self, **kwargs):
-            RetriedBatch.calls += 1
-            if RetriedBatch.calls <= 2:
-                return {"code": 0, "data": []}
-            return {"code": 0, "data": {"1": {"live_status": 0}}}
-
-    async def scenario():
-        started = asyncio.Event()
-        async def start(room):
-            assert room == 10
-            assert runtime_state.LAST_STATUS[room] == 0
-            runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(wait_connected=asyncio.Event().wait)
-            started.set()
-
-        async def tick(_seconds):
-            await anyio.lowlevel.checkpoint()
-
-        monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [10])
-        monkeypatch.setattr(runtime_state, "ROOM_UIDS", {10: 1})
+        monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [20, 10])
+        monkeypatch.setattr(monitoring_jobs.LiveSession, "open_room_ids", lambda rooms: {20})
+        monkeypatch.setattr(runtime_state, "RECOVERING_ROOMS", set())
+        monkeypatch.setattr(runtime_state, "SESSION_ATTRIBUTION_PAUSED", set())
+        monkeypatch.setattr(runtime_state, "ROOM_UIDS", {10: 1, 20: 2})
         monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {})
-        monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=lambda *a, **kw: RetriedBatch()))
+        monkeypatch.setattr(runtime_state, "aiohttp_session", SimpleNamespace(get=get))
         monkeypatch.setattr(monitoring_jobs, "start_client", start)
         monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", tick)
         with anyio.fail_after(2):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(monitoring_jobs.run_clients_loop)
-                await started.wait()
+                await runtime_state.STARTUP_ATTENTION_READY.wait()
+                assert started == authenticated == [20, 10]
+                assert runtime_state.LAST_STATUS == {}
+                assert runtime_state.CURRENT_SESSIONS == {}
+                assert 20 in runtime_state.SESSION_ATTRIBUTION_PAUSED
+                allow_retry.set()
+                await recovered.wait()
+                assert runtime_state.LAST_STATUS == {10: 1, 20: 0}
+                assert runtime_state.CURRENT_SESSIONS == {10: 10}
+                assert started == [20, 10]
                 tasks.cancel_scope.cancel()
-        assert not runtime_state.CURRENT_SESSIONS
 
     asyncio.run(scenario())

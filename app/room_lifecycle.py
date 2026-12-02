@@ -123,17 +123,19 @@ def resume_interrupted_session(room_id: int, start_dt: datetime.datetime, now: d
     return session_id
 
 
-def finish_expired_live_sessions(now: datetime.datetime, dependencies: LifecycleDependencies,
-                                 *, awaiting_identity: frozenset[int] | set[int] = frozenset()) -> None:
-    expired = [
-        (room_id, end_dt)
-        for room_id, end_dt in runtime_state.PENDING_SESSION_ENDS.items()
-        if room_id not in awaiting_identity and (now - end_dt).total_seconds() > LIVE_SESSION_GRACE_SECONDS
-    ]
-    for room_id, end_dt in expired:
+def finish_expired_live_session(room_id: int, now: datetime.datetime, dependencies: LifecycleDependencies) -> None:
+    end_dt = runtime_state.PENDING_SESSION_ENDS.get(room_id)
+    if end_dt is not None and (now - end_dt).total_seconds() > LIVE_SESSION_GRACE_SECONDS:
         session_id = runtime_state.CURRENT_SESSIONS.get(room_id)
         finish_live_session(room_id, end_dt, dependencies)
         logger.info("[%s] 下播宽限期结束，已确认关闭 session_id=%s", room_id, session_id)
+
+
+def finish_expired_live_sessions(now: datetime.datetime, dependencies: LifecycleDependencies,
+                                 *, awaiting_identity: frozenset[int] | set[int] = frozenset()) -> None:
+    for room_id in tuple(runtime_state.PENDING_SESSION_ENDS):
+        if room_id not in awaiting_identity:
+            finish_expired_live_session(room_id, now, dependencies)
 
 
 def ensure_room_state(room_id: int) -> None:

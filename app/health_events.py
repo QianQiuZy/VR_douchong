@@ -14,7 +14,9 @@ SHANGHAI = timezone(timedelta(hours=8))
 WINDOW_SECONDS = 3600
 UPSTREAM_PATHS = {
     "/room/v1/Room/get_status_info_by_uids": "live_status",
+    "/xlive/web-room/v1/index/getRoomBaseInfo": "room_base_info",
     "/room/v1/Room/get_info": "room_info",
+    "/room/v1/Room/room_init": "room_uid",
     "/xlive/general-interface/v1/guard/GuardActive": "guard",
     "/xlive/general-interface/v1/rank/getFansMembersRank": "fans",
     "/xlive/general-interface/v1/rank/queryContributionRank": "concurrency",
@@ -130,7 +132,9 @@ def trace_config():
 
     async def start(session, context, params):
         context.health = observation(params.url)
-        if params.headers.get("Upgrade", "").lower() == "websocket":
+        if context.health.target == "room_info" and context.trace_request_ctx == "live_status":
+            context.health.target = "room_status_detail"
+        elif params.headers.get("Upgrade", "").lower() == "websocket":
             context.health.target = "websocket"
 
     async def queued(session, context, params):
