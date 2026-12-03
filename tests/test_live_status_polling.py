@@ -190,6 +190,34 @@ def test_partial_batch_keeps_available_room_without_further_fallback(monkeypatch
     assert not poller.detail.active
 
 
+@pytest.mark.parametrize("by_room", [True, False])
+def test_partial_recovery_releases_only_rooms_with_matching_valid_status(monkeypatch, by_room):
+    rooms = [8, 9, 10, 11, 12]
+    monkeypatch.setattr(room_config, "get_room_ids", lambda: rooms)
+    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {r: 10 * r for r in rooms})
+    rows = {
+        ("1008" if by_room else "80"): {"room_id": 1008, "short_id": 8, "uid": 80, "live_status": 0},
+        ("10" if by_room else "100"): {"room_id": 10, "uid": 999, "live_status": 1},
+        ("11" if by_room else "110"): {"room_id": 11, "uid": 110, "live_status": -1},
+    }
+    monkeypatch.setattr(gateway, "fetch_status_batch", AsyncMock(return_value=rows))
+    poller = LiveStatusPoller(lambda *args: None)
+    # Room 12 has never needed the detail tier. Missing it must not add new work.
+    poller.uid_fallback.add(rooms[:-1] if by_room else rooms)
+    poller.detail.add(rooms[:-1])
+    uid_tokens, detail_tokens = dict(poller.uid_fallback.active), dict(poller.detail.active)
+    if by_room:
+        asyncio.run(poller._check_base(rooms))
+        del uid_tokens[8]
+    else:
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(poller.poll_uids())
+    del detail_tokens[8]
+    assert poller.uid_fallback.active == uid_tokens
+    assert poller.detail.active == detail_tokens
+
+
 def test_primary_failure_only_enrolls_affected_batch_and_keeps_its_progress(monkeypatch):
     rooms = list(range(1, 102))
     monkeypatch.setattr(room_config, "get_room_ids", lambda: rooms)

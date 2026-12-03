@@ -35,7 +35,7 @@ from .danmaku_archive import archive_danmaku_metrics
 from .config import APP_HOST, APP_PORT
 from .database import create_schema, ensure_runtime_schema, log_pool_status
 from .logging_setup import configure_logging
-from .metrics_runtime import checkpoint_session, retry_failed_buckets
+from .metrics_runtime import checkpoint_session, load_opening_payments, retry_failed_buckets
 from .models import LiveSession, RoomInfo
 from .whale_archive import archive_whale_month
 
@@ -268,6 +268,7 @@ async def main() -> None:
     runtime_state.MAIN_LOOP = asyncio.get_running_loop()
     attention_ready = asyncio.Event()
     runtime_state.STARTUP_ATTENTION_READY = attention_ready
+    load_opening_payments()
     danmaku_recovery.refresh_rooms()
     danmaku_metrics.start_tracking()
     init_room_info()

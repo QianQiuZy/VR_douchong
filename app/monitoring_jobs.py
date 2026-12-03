@@ -29,7 +29,7 @@ from .blivedm.clients.ws_base import InitError
 from .config import ATTENTION_DAILY_ROOM_SLEEP_SECONDS
 from .live_client import AuthenticatedLiveClient
 from .live_startup import StartupRooms, reported_start
-from .live_status_polling import LiveStatusPoller
+from .live_status_polling import LiveStatusPoller, valid_room_status
 from .metrics_runtime import checkpoint_session, record_concurrency, restore_session, retry_failed_buckets, start_session
 from .models import (
     Attention,
@@ -618,18 +618,6 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
     return True
 
 
-def _status_uid(room_id: int, info: dict) -> int | None:
-    if str(room_id) not in (str(info.get("room_id")), str(info.get("short_id"))):
-        return None
-    try:
-        uid = int(str(info.get("uid")))
-    except ValueError:
-        return None
-    if uid > 0 and runtime_state.ROOM_UIDS.get(room_id, uid) == uid:
-        return uid
-    return None
-
-
 def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms | None,
                          pending_starts: dict[int, datetime.datetime], *, detail: bool) -> None:
     from . import room_lifecycle
@@ -637,30 +625,29 @@ def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms 
     if room_id not in room_config.get_room_ids():
         return  # The room was removed while the request was in flight.
     now = _now()
-    if isinstance(info, dict) and _status_uid(room_id, info) is not None:
-        status = str(info.get("live_status"))
-        if status in {"0", "1", "2"}:
-            if startup is not None and not startup.finished:
-                if status == "1":
-                    startup.live_rooms.add(room_id)
-                else:
-                    startup.live_rooms.discard(room_id)
-                startup.changed.set()
-            if (not detail and status == "1" and runtime_state.LAST_STATUS.get(room_id) == 1
-                    and room_id not in runtime_state.LOCKED_ROOM_UNTIL):
-                start = reported_start(info, now)
-                segment = runtime_state.STREAM_STARTS.get(room_id)
-                previous = runtime_state.LIVE_INFO.get(room_id, {}).get("live_time")
-                if (start and segment and start > segment and previous and start.strftime("%Y-%m-%d %H:%M:%S") > previous
-                        and pending_starts.get(room_id) != start):
-                    # A single changed batch timestamp must not split a running session.
-                    runtime_state.await_live_segment(room_id)
-                    pending_starts[room_id] = start
-                    runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
-                    return
-            pending_starts.pop(room_id, None)
-            if not _apply_room_status(room_id, info, now):
-                return  # An ambiguous restart must not expire the previous session.
+    if valid_room_status(info, room_id):
+        status = str(info["live_status"])
+        if startup is not None and not startup.finished:
+            if status == "1":
+                startup.live_rooms.add(room_id)
+            else:
+                startup.live_rooms.discard(room_id)
+            startup.changed.set()
+        if (not detail and status == "1" and runtime_state.LAST_STATUS.get(room_id) == 1
+                and room_id not in runtime_state.LOCKED_ROOM_UNTIL):
+            start = reported_start(info, now)
+            segment = runtime_state.STREAM_STARTS.get(room_id)
+            previous = runtime_state.LIVE_INFO.get(room_id, {}).get("live_time")
+            if (start and segment and start > segment and previous and start.strftime("%Y-%m-%d %H:%M:%S") > previous
+                    and pending_starts.get(room_id) != start):
+                # A single changed batch timestamp must not split a running session.
+                runtime_state.await_live_segment(room_id)
+                pending_starts[room_id] = start
+                runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
+                return
+        pending_starts.pop(room_id, None)
+        if not _apply_room_status(room_id, info, now):
+            return  # An ambiguous restart must not expire the previous session.
     if room_id in runtime_state.PENDING_SESSION_ENDS:
         room_lifecycle.finish_expired_live_session(room_id, now, lifecycle_dependencies())
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import sqlite3
 import threading
 from collections import deque
 from dataclasses import dataclass, replace
@@ -12,8 +13,9 @@ from uuid import uuid4
 from redis import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import DanmakuBucketTarget, DanmakuCounts, rounded_concurrency, runtime_state
+from . import DanmakuBucketTarget, DanmakuCounts, opening_payment_journal, rounded_concurrency, runtime_state
 from .models import LiveSession, LiveSession15mStats
+from .opening_payment_journal import OpeningPayments
 from .redis_metrics import opening_payer_sizes, restore_session_payers
 from .repositories.history import notify_history_change
 from .repositories.session_15m import read_open_metrics, save_opening_payments
@@ -43,6 +45,7 @@ class _Bucket:
     max_concurrency: int = 0
     payer_count: int = 0
     dirty: bool = False
+    included_payment_token: str | None = None
 
     @property
     def end_time(self) -> datetime.datetime:
@@ -67,14 +70,13 @@ _lock = threading.RLock()
 _failed_writes: dict[tuple[int, int], tuple[_Bucket, datetime.datetime]] = {}
 
 
-@dataclass(frozen=True, slots=True)
-class _OpeningPayments:
-    session_id: int
-    token: str
-    groups: dict[DanmakuBucketTarget, BucketPayments]
+_opening_payments: dict[int, deque[OpeningPayments]] = {}
 
 
-_opening_payments: dict[int, deque[_OpeningPayments]] = {}
+def load_opening_payments() -> None:
+    """Restore the FIFO before collection, checkpointing or archive work starts."""
+    with _lock:
+        _opening_payments.update(opening_payment_journal.load())
 
 
 def pending_payment_rooms() -> set[int]:
@@ -87,19 +89,25 @@ def queue_opening_payments(session_id: int, groups: dict[DanmakuBucketTarget, Bu
         bucket = _buckets[session_id]
         _buckets[session_id] = _advance(bucket, max(group.last_event for group in groups.values()))
         queue = _opening_payments.setdefault(bucket.room_id, deque())
-        queue.append(_OpeningPayments(session_id, uuid4().hex, groups))
+        queue.append(OpeningPayments(session_id, uuid4().hex, groups))
         _write_opening_payments(bucket.room_id)
 
 
 def _write_opening_payments(room_id: int) -> None:
     queue = _opening_payments[room_id]
+    try:
+        opening_payment_journal.store(room_id, queue)
+    except (OSError, sqlite3.Error) as exc:
+        logger.error("[WS] 开播付费批次暂存失败，保留内存重试 room_id=%s error=%s", room_id, type(exc).__name__)
+        return
     while queue:
         batch = queue[0]
         sid = batch.session_id
         try:
             session_size, sizes = opening_payer_sizes(sid, batch.groups)
             save_opening_payments(sid, room_id, batch.token, batch.groups, session_size, sizes)
-        except (RedisError, SQLAlchemyError) as exc:
+            opening_payment_journal.acknowledge(batch.token)
+        except (RedisError, SQLAlchemyError, sqlite3.Error, OSError) as exc:
             logger.error("[WS] 开播付费统计待重试 room_id=%s session_id=%s error=%s", room_id, sid, type(exc).__name__)
             return
         for target, group in batch.groups.items():
@@ -109,6 +117,8 @@ def _write_opening_payments(room_id: int) -> None:
             for bucket in (_buckets.get(sid), failed[0] if failed else None):
                 if bucket is None or bucket.bucket_index != target.bucket_index:
                     continue
+                if bucket.included_payment_token == batch.token:
+                    continue  # A restored SQL snapshot already includes this unacknowledged batch.
                 for field, delta in group.amounts.items():
                     setattr(bucket, field, getattr(bucket, field) + delta)
                 bucket.payer_count = max(bucket.payer_count, sizes.get(target.bucket_index, 0))
@@ -132,9 +142,11 @@ def restore_session(session_id: int, room_id: int, start_time: datetime.datetime
         if session_id in _buckets:
             return
         bucket = _Bucket(session_id, room_id, start_time.strftime("%Y%m"), 0, start_time)
-        latest, total, samples, maximum, payers = read_open_metrics(LiveSession15mStats, LiveSession, session_id)
+        latest, total, samples, maximum, payers = read_open_metrics(
+            LiveSession15mStats, LiveSession, session_id, room_id if room_id in _opening_payments else None
+        )
         if latest is not None:
-            row, subtotal = latest
+            row, subtotal, included_token = latest
             # Pre-upgrade rows lack a poll checkpoint. Only metric-bearing
             # intervals are considered here (danmaku-only rows have a scheduled end).
             runtime_state.LAST_LIVE_OBSERVATIONS.setdefault(session_id, row.end_time)
@@ -144,6 +156,7 @@ def restore_session(session_id: int, room_id: int, start_time: datetime.datetime
                 blind_box_count=row.blind_box_count, blind_box_profit=row.blind_box_profit,
                 concurrency_total=int(subtotal or 0), sample_count=row.sample_count,
                 max_concurrency=row.max_concurrency or 0, payer_count=row.payer_count,
+                included_payment_token=included_token,
             )
             bucket = saved if row.end_time < saved.end_time else _new_bucket(saved)
         restore_session_payers(session_id, bucket.bucket_index, payers)

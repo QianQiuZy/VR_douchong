@@ -300,3 +300,47 @@ def test_sigterm_drains_active_collector_in_child_process():
     result = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True,
                             timeout=30, check=True)
     assert "drained" in result.stdout.splitlines()
+
+
+def test_opening_payment_journal_preserves_fifo_and_legacy_danmaku(tmp_path, monkeypatch):
+    import sqlite3
+    from collections import Counter
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from redis.exceptions import ConnectionError
+    from app import opening_payment_journal as journal
+    from app.ws_event_buffer import BucketPayments
+
+    rooms = tmp_path / "config" / "rooms.json"
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(rooms))
+    for attr in ("_buckets", "_failed_writes", "_opening_payments"):
+        monkeypatch.setattr(metrics_runtime, attr, {})
+    monkeypatch.setattr(metrics_runtime, "opening_payer_sizes", Mock(side_effect=ConnectionError()))
+    start = datetime.datetime(2026, 12, 1, 12)
+    metrics_runtime.start_session(44, 301, start)
+    target = metrics_runtime.danmaku_bucket_target(44, start)
+    first = {target: BucketPayments(start, Counter(gift=3, blind_box_profit=-4), {7, 8})}
+    second = {target: BucketPayments(start, Counter(guard=2), {8})}
+    metrics_runtime.queue_opening_payments(44, first)  # Journal directory temporarily unavailable.
+    assert metrics_runtime.pending_payment_rooms() == {301}
+    rooms.parent.mkdir()
+    with closing(sqlite3.connect(journal.journal_path())) as db, db:
+        db.execute("CREATE TABLE batch (seq INTEGER PRIMARY KEY, room INTEGER, token TEXT, data TEXT)")
+        db.execute("INSERT INTO batch VALUES(1,301,'old','existing danmaku')")
+    assert journal.load() == {}
+    metrics_runtime.queue_opening_payments(44, second)
+    backlog = journal.load()[301]
+    assert [batch.groups for batch in backlog] == [first, second]
+    assert len({batch.token for batch in backlog}) == 2
+
+    monkeypatch.setattr(metrics_runtime, "_opening_payments", {})
+    metrics_runtime.load_opening_payments()
+    committed = Mock()
+    monkeypatch.setattr(metrics_runtime, "opening_payer_sizes", lambda *args: (2, {0: 2}))
+    monkeypatch.setattr(metrics_runtime, "save_opening_payments", committed)
+    metrics_runtime.retry_failed_buckets()
+    assert [call.args[2] for call in committed.call_args_list] == [batch.token for batch in backlog]
+    assert not journal.load()
+    with closing(sqlite3.connect(journal.journal_path())) as db:
+        assert db.execute("SELECT data FROM batch").fetchall() == [("existing danmaku",)]

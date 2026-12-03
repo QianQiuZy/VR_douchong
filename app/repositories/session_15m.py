@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import logging
 
-from sqlalchemy import func, inspect, or_, select, text
+from sqlalchemy import func, inspect, literal, or_, select, text
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -28,7 +28,7 @@ DANMAKU_COLUMNS = {
 }
 
 
-def read_open_metrics(model, parent, session_id: int):
+def read_open_metrics(model, parent, session_id: int, pending_room: int | None = None):
     """Summarize all samples, then load just the last metric bucket in the same transaction."""
     # Open sessions stay in the hot tables across month boundaries. Older rows
     # only contain a rounded average and sample count.
@@ -39,10 +39,17 @@ def read_open_metrics(model, parent, session_id: int):
             select(func.sum(sample_sum), func.sum(model.sample_count), func.max(model.max_concurrency), parent_payers)
             .where(model.session_id == session_id)
         ).one()
-        # Danmaku has an independent write path and can create later placeholder
-        # rows while the last payment/concurrency interval is still partial.
+        # Read the opening-payment cursor alongside the absolute totals after a restart.
+        cursor = literal(None)
+        if pending_room is not None:
+            from ..models import DanmakuReplayCursor
+
+            cursor = select(DanmakuReplayCursor.token).where(
+                DanmakuReplayCursor.stream == f"opening-payments:{pending_room}"
+            ).scalar_subquery()
+        # Danmaku-only placeholder rows may be newer than the last metric-bearing bucket.
         latest = session.execute(
-            select(model, sample_sum).where(model.session_id == session_id, or_(
+            select(model, sample_sum, cursor).where(model.session_id == session_id, or_(
                 model.sample_count > 0, model.gift != 0, model.guard != 0, model.super_chat != 0,
                 model.blind_box_count != 0, model.blind_box_profit != 0, model.payer_count > 0,
             )).order_by(model.bucket_index.desc()).limit(1)

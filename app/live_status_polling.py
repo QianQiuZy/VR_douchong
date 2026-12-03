@@ -3,10 +3,23 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
 from itertools import islice
+from typing import TypeGuard
 
 from . import bilibili_gateway, room_config, runtime_state
 
 BATCH_SIZE = 100
+
+
+def valid_room_status(info: object, room_id: int) -> TypeGuard[dict]:
+    if not isinstance(info, dict) or str(info.get("live_status")) not in {"0", "1", "2"}:
+        return False
+    if str(room_id) not in (str(info.get("room_id")), str(info.get("short_id"))):
+        return False
+    try:
+        uid = int(str(info.get("uid")))
+    except ValueError:
+        return False
+    return uid > 0 and runtime_state.ROOM_UIDS.get(room_id, uid) == uid
 
 
 class _FallbackRooms:
@@ -97,8 +110,6 @@ class LiveStatusPoller:
         if rows is None:
             self.uid_fallback.add(current)
             return
-        self.uid_fallback.discard(current)
-        self.detail.discard(current)
         by_room = {}
         for key, info in rows.items():
             if isinstance(info, dict) and str(info.get("room_id")) == key:
@@ -106,7 +117,11 @@ class LiveStatusPoller:
                 if info.get("short_id"):
                     by_room[str(info["short_id"])] = info
         for room in current:
-            self.observe(room, by_room.get(str(room)), False)
+            info = by_room.get(str(room))
+            if valid_room_status(info, room):
+                self.uid_fallback.discard((room,))
+                self.detail.discard((room,))
+            self.observe(room, info, False)
 
     async def poll_uids(self) -> None:
         while True:
@@ -135,9 +150,11 @@ class LiveStatusPoller:
                     if rows is None:
                         self.detail.add(rooms)
                     else:
-                        self.detail.discard(rooms)
+                        info = rows.get(str(uid))
                         for room in rooms:
-                            self.observe(room, rows.get(str(uid)), False)
+                            if valid_room_status(info, room):
+                                self.detail.discard((room,))
+                            self.observe(room, info, False)
                 await asyncio.sleep(30 if len(uids) <= BATCH_SIZE else 15)
 
     def _current_uid_groups(self, batch: dict[int, dict[int, object]]) -> dict[int, dict[int, object]]:

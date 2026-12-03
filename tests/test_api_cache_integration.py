@@ -10,6 +10,8 @@ import datetime
 import gzip
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -1098,12 +1100,13 @@ def test_real_room_visibility_keeps_mysql_writes_and_complete_snapshots(services
 
 
 @pytest.fixture
-def opening_ws(services, monkeypatch):
+def opening_ws(services, monkeypatch, tmp_path):
     from asyncio import Queue
     from app import metrics_runtime
     from app.repositories import live_sessions, live_session_snapshots, live_stats, monthly, session_15m, session_duration, super_chat
 
     _, _, factory, first_day = services
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
     for module in (monthly, live_sessions, live_session_snapshots, live_stats, session_15m, session_duration, super_chat):
         monkeypatch.setattr(module, "Session", factory)
     for key in ("CURRENT_SESSIONS", "STREAM_STARTS", "LAST_STATUS", "LIVE_INFO", "CONCURRENCY_CACHE",
@@ -1223,6 +1226,71 @@ def test_opening_payment_retry_preserves_event_buckets(opening_ws, monkeypatch, 
         assert (sql.get(LiveSession, sid).gift, sql.get(LiveSession, sid).payer_count) == (5, 1)
         rows = sql.query(LiveSession15mStats).filter_by(session_id=sid).order_by(LiveSession15mStats.bucket_index).all()
         assert [(r.gift, r.payer_count, r.sample_count) for r in rows] == [(3, 1, 0), (2, 1, 1)]
+
+
+@pytest.mark.parametrize("failure", ["redis_unavailable", "lost_sql_ack"])
+def test_opening_payments_survive_collector_restart(opening_ws, monkeypatch, request, failure):
+    from types import SimpleNamespace
+    from sqlalchemy.exc import SQLAlchemyError
+    from app import bootstrap, event_ingestion, metrics_runtime, monitoring_jobs, redis_metrics
+    from app.repositories import session_15m
+
+    factory, start = opening_ws
+    room = 742003
+    now = start + datetime.timedelta(seconds=5)
+    redis_url = f"redis://127.0.0.1:{os.environ['VR_CACHE_TEST_REDIS_PORT']}/13"
+    payer_client = redis.Redis.from_url(redis_url, decode_responses=True)
+    monkeypatch.setattr(redis_metrics, "_client", payer_client)
+    assert monitoring_jobs._apply_room_status(room, {"live_status": 0}, start)
+    event_ingestion.MyHandler()._on_gift(SimpleNamespace(room_id=room), SimpleNamespace(
+        gift_name="gift", uid=101, uname="QA", num=1, timestamp=int(now.timestamp()),
+        total_price=5000, total_coin=5000, is_blind_box=False,
+    ))
+
+    def interrupted_redis(*args):
+        raise redis.ConnectionError("synthetic outage")
+
+    def lost_ack(*args):
+        session_15m.save_opening_payments(*args)
+        raise SQLAlchemyError("lost commit acknowledgement")
+
+    with monkeypatch.context() as faults:
+        if failure == "redis_unavailable":
+            faults.setattr(metrics_runtime, "opening_payer_sizes", interrupted_redis)
+        else:
+            faults.setattr(metrics_runtime, "save_opening_payments", lost_ack)
+        assert monitoring_jobs._apply_room_status(room, {"live_status": 1, "live_time": int(start.timestamp())}, now)
+        sid = runtime_state.CURRENT_SESSIONS[room]
+        bootstrap._flush_active_metrics(now)
+        assert metrics_runtime.pending_payment_rooms() == {room}
+    request.addfinalizer(lambda: payer_client.delete(
+        f"vr:payer:session:{sid}", f"vr:payer:bucket:{sid}:0",
+        f"vr:payer:day:{start:%Y%m%d}:{room}", f"vr:payer:month:{start:%Y%m}:{room}",
+    ))
+    env = {**os.environ, "ROOMS_JSON_PATH": runtime_state.ROOMS_JSON_PATH, "DB_HOST": "127.0.0.1",
+           "DB_NAME": "vr_cache_test", "DB_USER": "root", "DB_PASSWORD": "vr_cache_test",
+           "DB_PORT": os.environ["VR_CACHE_TEST_MYSQL_PORT"], "REDIS_URL": redis_url}
+    subprocess.run([sys.executable, "-c", """
+import sys
+from datetime import datetime, timedelta
+from app import metrics_runtime as metrics
+sid, room = map(int, sys.argv[1:3])
+start = datetime.fromisoformat(sys.argv[3])
+metrics.load_opening_payments()
+assert metrics.pending_payment_rooms() == {room}
+metrics.restore_session(sid, room, start)
+metrics.retry_failed_buckets()
+# Force an absolute checkpoint after replay, including when SQL committed before the restart.
+metrics.record_concurrency(sid, start + timedelta(seconds=6), 4)
+metrics.checkpoint_session(sid, start + timedelta(seconds=7))
+metrics.load_opening_payments()
+assert not metrics.pending_payment_rooms()
+""", str(sid), str(room), start.isoformat()], env=env, check=True, timeout=30)
+    with factory() as sql:
+        for row in (sql.get(LiveSession, sid), sql.get(LiveSession15mStats, (sid, 0)),
+                    sql.get(RoomStatsMonthly, (room, start.strftime("%Y%m"))),
+                    sql.get(RoomLiveStats, (room, start.date()))):
+            assert (row.gift, row.payer_count) == (5, 1)
 
 
 def test_danmaku_senders_from_web_event_to_redis_archive_and_api(services, monkeypatch):
