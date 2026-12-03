@@ -125,8 +125,8 @@ async def ensure_bili_ticket(force: bool = False) -> str:
     return ticket
 
 
-async def fetch_status_batch(ids: list[int], *, by_room: bool = False) -> tuple[bool, dict | None]:
-    """Return (received 412, rows). Only an explicit 412 enables the next polling tier."""
+async def fetch_status_batch(ids: list[int], *, by_room: bool = True) -> dict | None:
+    """Return the batch rows, or None when the endpoint cannot serve the request."""
     if by_room:
         url = ROOM_BASE_INFO_API
         params = [("req_biz", "web_room_componet"), *(("room_ids", str(room)) for room in ids)]
@@ -141,21 +141,25 @@ async def fetch_status_batch(ids: list[int], *, by_room: bool = False) -> tuple[
         ) as response:
             if response.status != 200:
                 logger.warning("[LiveStatus] %s HTTP %s count=%s", endpoint, response.status, len(ids))
-                return response.status == 412, None
+                return None
             payload = await response.json(content_type=None)
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
         logger.warning("[LiveStatus] %s 请求失败 error=%s", endpoint, type(exc).__name__)
-        return False, None
+        return None
     if not isinstance(payload, dict):
-        return False, None
+        return None
     code = payload.get("code", 0)
     if code != 0:
         logger.warning("[LiveStatus] %s code=%s count=%s", endpoint, code, len(ids))
-        return code in (-412, 412), None
+        return None
     rows = payload.get("data")
     if by_room and isinstance(rows, dict):
         rows = rows.get("by_room_ids")
-    return False, rows if isinstance(rows, dict) else None
+    if isinstance(rows, dict):
+        for info in rows.values():
+            if isinstance(info, dict) and str(info.get("live_status")) in {"0", "1", "2"}:
+                return rows
+    return None
 
 
 async def _fetch_room_info(room_id: int, *, for_status: bool = False) -> dict | None:

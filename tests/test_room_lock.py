@@ -139,7 +139,8 @@ def test_status_poll_only_starts_session_after_room_lock_expires(lock_state, mon
             return False
 
         async def json(self, **kwargs):
-            return {"data": {"1": {"room_id": room, "uid": 1, "live_status": 1, "title": "new live", "live_time": int(now.timestamp())}}}
+            row = {"room_id": room, "uid": 1, "live_status": 1, "title": "new live", "live_time": int(now.timestamp())}
+            return {"data": {"by_room_ids": {str(room): row}}}
 
     class Session:
         def get(self, *args, **kwargs):

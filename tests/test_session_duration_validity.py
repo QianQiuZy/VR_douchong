@@ -97,7 +97,9 @@ def poll(monkeypatch, now, status, start=None):
             return False
 
         async def json(self, **kwargs):
-            return {"data": {"1": {"room_id": ROOM, "uid": 1, "live_status": status, "live_time": int((start or now).timestamp()), "title": "new"}}}
+            row = {"room_id": ROOM, "uid": 1, "live_status": status,
+                   "live_time": int((start or now).timestamp()), "title": "new"}
+            return {"data": {"by_room_ids": {str(ROOM): row}}}
 
     class Session:
         def get(self, *args, **kwargs):
@@ -783,9 +785,9 @@ def test_missing_start_during_grace_waits_for_confirmed_reopen(duration_state, m
     now = reopened + datetime.timedelta(seconds=5)
     observations = iter([{"live_status": 1}, {"live_status": 1, "live_time": int(reopened.timestamp())}])
 
-    async def batch(uids):
-        assert uids == [99]
-        return False, {"99": {"room_id": ROOM, "uid": 99, **next(observations)}}
+    async def batch(rooms):
+        assert rooms == [ROOM]
+        return {str(ROOM): {"room_id": ROOM, "uid": 99, **next(observations)}}
 
     async def tick(_):
         with factory() as sql:

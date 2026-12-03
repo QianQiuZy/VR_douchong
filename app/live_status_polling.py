@@ -1,4 +1,4 @@
-"""Batch status polling and the two independently paced 412 fallbacks."""
+"""Room status polling with independently paced UID and room detail fallbacks."""
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -24,13 +24,15 @@ class _FallbackRooms:
         for room in rooms:
             self.active.pop(room, None)
 
+    async def wait(self) -> None:
+        while not self.active:
+            self.ready.clear()
+            await self.ready.wait()
+
     async def batches(self, size: int) -> AsyncIterator[dict[int, object]]:
         served = set()
         while True:
-            if not self.active:
-                served.clear()
-                self.ready.clear()
-                await self.ready.wait()
+            await self.wait()
             served.intersection_update(self.active.values())
             batch = dict(islice(((r, token) for r, token in self.active.items() if token not in served), size))
             if not batch:
@@ -43,14 +45,14 @@ class _FallbackRooms:
 class LiveStatusPoller:
     def __init__(self, observe: Callable[[int, dict | None, bool], None]):
         self.observe = observe
-        self.base = _FallbackRooms()
+        self.uid_fallback = _FallbackRooms()
         self.detail = _FallbackRooms()
         self.missing_uids = asyncio.Event()
 
     async def run(self) -> None:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.resolve_uids())
-            tasks.create_task(self.poll_base())
+            tasks.create_task(self.poll_uids())
             tasks.create_task(self.poll_details())
             await self.poll_primary()
 
@@ -73,57 +75,29 @@ class LiveStatusPoller:
                 await asyncio.sleep(30)
 
     async def poll_primary(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
             rooms = room_config.get_room_ids()
-            removed = self.base.active.keys() - rooms
-            self.base.discard(removed)
+            removed = self.uid_fallback.active.keys() - rooms
+            self.uid_fallback.discard(removed)
             self.detail.discard(removed)
-            by_uid: dict[int, list[int]] = {}
-            for room in rooms:
-                uid = runtime_state.ROOM_UIDS.get(room)
-                if uid is not None:
-                    by_uid.setdefault(uid, []).append(room)
-                else:
-                    self.missing_uids.set()
-            uids = list(by_uid)
-            if not uids:
+            if any(room not in runtime_state.ROOM_UIDS for room in rooms):
+                self.missing_uids.set()
+            if not rooms:
                 await asyncio.sleep(1)
-            for offset in range(0, len(uids), BATCH_SIZE):
-                batch = uids[offset:offset + BATCH_SIZE]
-                blocked, rows = await bilibili_gateway.fetch_status_batch(batch)
-                configured = set(room_config.get_room_ids())
-                requested = {room: uid for uid in batch for room in by_uid[uid]
-                             if room in configured and runtime_state.ROOM_UIDS.get(room) == uid}
-                if blocked:
-                    self.base.add(requested)
-                else:
-                    if rows is not None:
-                        self.base.discard(requested)
-                        self.detail.discard(requested)
-                    for room, uid in requested.items():
-                        if rows is not None or room not in self.base.active:
-                            self.observe(room, rows.get(str(uid)) if rows is not None else None, False)
-                await asyncio.sleep(30 if len(uids) <= BATCH_SIZE else 15)
+            for offset in range(0, len(rooms), BATCH_SIZE):
+                next_request = loop.time() + 15
+                await self._check_base(rooms[offset:offset + BATCH_SIZE])
+                await asyncio.sleep(max(0.0, next_request - loop.time()))
 
-    async def poll_base(self) -> None:
-        loop = asyncio.get_running_loop()
-        async for batch in self.base.batches(BATCH_SIZE):
-            next_request = loop.time() + 15
-            await self._check_base(batch)
-            await asyncio.sleep(max(0.0, next_request - loop.time()))
-
-    async def _check_base(self, batch: dict[int, object]) -> None:
-        blocked, rows = await bilibili_gateway.fetch_status_batch(list(batch), by_room=True)
-        # A successful higher tier invalidates queued and in-flight results from this tier.
-        current = [room for room, token in batch.items() if self.base.active.get(room) is token]
-        if blocked:
-            self.detail.add(current)
-            return
+    async def _check_base(self, batch: list[int]) -> None:
+        rows = await bilibili_gateway.fetch_status_batch(batch)
+        configured = set(room_config.get_room_ids())
+        current = [room for room in batch if room in configured]
         if rows is None:
-            for room in current:
-                if room not in self.detail.active:
-                    self.observe(room, None, False)
+            self.uid_fallback.add(current)
             return
+        self.uid_fallback.discard(current)
         self.detail.discard(current)
         by_room = {}
         for key, info in rows.items():
@@ -133,6 +107,51 @@ class LiveStatusPoller:
                     by_room[str(info["short_id"])] = info
         for room in current:
             self.observe(room, by_room.get(str(room)), False)
+
+    async def poll_uids(self) -> None:
+        while True:
+            await self.uid_fallback.wait()
+            by_uid: dict[int, dict[int, object]] = {}
+            configured = set(room_config.get_room_ids())
+            for room, token in self.uid_fallback.active.items():
+                if room not in configured:
+                    continue
+                uid = runtime_state.ROOM_UIDS.get(room)
+                if uid is None:
+                    self.detail.add([room])
+                else:
+                    by_uid.setdefault(uid, {})[room] = token
+            uids = list(by_uid)
+            if not uids:
+                await asyncio.sleep(1)
+            for offset in range(0, len(uids), BATCH_SIZE):
+                batch = {uid: by_uid[uid] for uid in uids[offset:offset + BATCH_SIZE]}
+                requested = self._current_uid_groups(batch)
+                if not requested:
+                    continue
+                rows = await bilibili_gateway.fetch_status_batch(list(requested), by_room=False)
+                # Recovery invalidates the original tokens, even if the room fails again.
+                for uid, rooms in self._current_uid_groups(requested).items():
+                    if rows is None:
+                        self.detail.add(rooms)
+                    else:
+                        self.detail.discard(rooms)
+                        for room in rooms:
+                            self.observe(room, rows.get(str(uid)), False)
+                await asyncio.sleep(30 if len(uids) <= BATCH_SIZE else 15)
+
+    def _current_uid_groups(self, batch: dict[int, dict[int, object]]) -> dict[int, dict[int, object]]:
+        configured = set(room_config.get_room_ids())
+        current = {}
+        for uid, rooms in batch.items():
+            valid = {
+                room: token for room, token in rooms.items()
+                if room in configured and self.uid_fallback.active.get(room) is token
+                and runtime_state.ROOM_UIDS.get(room) == uid
+            }
+            if valid:
+                current[uid] = valid
+        return current
 
     async def poll_details(self) -> None:
         async for batch in self.detail.batches(1):
