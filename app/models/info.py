@@ -2,6 +2,7 @@ import datetime
 
 from sqlalchemy import Column, Date, Index, Integer, PrimaryKeyConstraint, String
 
+from ..data_types import ROOM_ID
 from ..database import Base
 from ..repositories.info import (
     attention_upsert_daily,
@@ -16,7 +17,7 @@ class RoomInfo(Base):
     """房间基础信息：主播名称 & 粉丝数"""
 
     __tablename__ = "room_info"
-    room_id = Column(Integer, primary_key=True)
+    room_id = Column(ROOM_ID, primary_key=True)
     anchor_name = Column(String(100), nullable=False)
     attention = Column(Integer, default=0, nullable=False)
 
@@ -33,7 +34,7 @@ class Attention(Base):
     """每日粉丝数、守护与粉丝团快照；主键：room_id + date"""
 
     __tablename__ = "attention"
-    room_id = Column(Integer, nullable=False)
+    room_id = Column(ROOM_ID, nullable=False)
     date = Column(Date, nullable=False)
     attention = Column(Integer, nullable=True)
     guard_1 = Column(Integer, default=0, nullable=False)

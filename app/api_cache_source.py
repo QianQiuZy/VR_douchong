@@ -18,6 +18,7 @@ from .repositories.tables import month_range, month_str, normalize_month_code, s
 from .runtime_state import SHANGHAI
 
 BASE_TABLES = ("room_info", "room_stats_monthly", "room_blind_box_monthly")
+MONTHLY_TABLES = BASE_TABLES[1:]
 MONTH_TABLES = (
     "room_live_stats",
     "attention",
@@ -65,6 +66,7 @@ class Snapshot:
     tables: dict[str, list[dict]]
     months: set[str] = field(default_factory=set)
     recent_entries: list[dict] = field(default_factory=list)
+    changed_months: set[str] = field(default_factory=set)
 
 
 class SnapshotReader:
@@ -82,6 +84,7 @@ class SnapshotReader:
         self.buckets: dict[int, list[dict]] = {}
         self.current_month: str | None = None
         self.hot_months: set[str] = set()
+        self.monthly_revisions: dict[str, tuple] = {}
 
     def query(self, sql: str, params=None) -> list[dict]:
         with self.connection.cursor() as cursor:
@@ -115,7 +118,9 @@ class SnapshotReader:
         self.metadata = {row["TABLE_NAME"] for row in rows}
         # Old, unarchived hot rows may be the only evidence that a month exists.
         rows = self.query(
-            "SELECT month AS month FROM live_session UNION "
+            "SELECT month AS month FROM room_stats_monthly UNION "
+            "SELECT month FROM room_blind_box_monthly UNION "
+            "SELECT month FROM live_session UNION "
             "SELECT month FROM live_session_15m_stats UNION "
             "SELECT DATE_FORMAT(date, '%Y%m') FROM room_live_stats UNION "
             "SELECT DATE_FORMAT(date, '%Y%m') FROM attention UNION "
@@ -125,6 +130,34 @@ class SnapshotReader:
         self.hot_months = {
             row["month"] for row in rows if normalize_month_code(row["month"])
         }
+
+    def _monthly_base(self, month):
+        return {table: self.query(f"SELECT * FROM `{table}` WHERE month=%s", (month,))
+                for table in MONTHLY_TABLES}
+
+    def _historical_revisions(self, month):
+        # Metadata cannot detect a manual UPDATE of an existing month. Scan
+        # fingerprints periodically, sending only one row per month/table.
+        fields = (
+            "room_id,gift,guard,super_chat,payer_count,danmaku_count,emoticon_danmaku_count,"
+            "captain_danmaku_count,admiral_danmaku_count,governor_danmaku_count,normal_danmaku_count,"
+            "danmaku_user_count,danmaku_status,danmaku_top1_ratio,danmaku_top5_ratio,danmaku_top10_ratio,"
+            "danmaku_top1pct_ratio,whale_status,whale_top1_ratio,whale_top5_ratio,whale_top10_ratio,"
+            "whale_top1pct_ratio,whale_total_revenue",
+            "room_id,blind_box_count,blind_box_profit",
+        )
+        statements = [
+            f"SELECT {index} AS kind,month,COUNT(*) AS size,"
+            f"BIT_XOR(CAST(CONV(SUBSTRING(SHA2(JSON_ARRAY({columns}),256),1,16),16,10) AS UNSIGNED)) AS revision "
+            f"FROM `{table}` WHERE month < %s GROUP BY month"
+            for index, (table, columns) in enumerate(zip(MONTHLY_TABLES, fields, strict=True))
+        ]
+        rows = self.query(" UNION ALL ".join(statements), (month, month))
+        revs = {}
+        for row in rows:
+            revs.setdefault(row["month"], []).append((row["kind"], row["size"], row["revision"]))
+        new = {month: tuple(sorted(values)) for month, values in revs.items()}
+        return new
 
     def read_table(self, prefix: str, month: str) -> list[dict]:
         if prefix == "room_entry_log":
@@ -239,13 +272,13 @@ class SnapshotReader:
     def current(self, *, discover: bool = False) -> Snapshot:
         month = month_str()
         stamp = self.store.clock()
+        new_revisions = self.monthly_revisions
         # Do not mutate incremental state until the complete read transaction commits.
         with self.transaction():
             if discover or not self.metadata:
                 self.discover()
-            base = {
-                table: self.query(f"SELECT * FROM `{table}`") for table in BASE_TABLES
-            }
+                new_revisions = self._historical_revisions(month)
+            base = {"room_info": self.query("SELECT * FROM room_info"), **self._monthly_base(month)}
             tables = {
                 table: self.read_table(table, month) for table in MONTH_TABLES[:3]
             }
@@ -317,7 +350,10 @@ class SnapshotReader:
             row for rows in self.buckets.values() for row in rows
         ]
         tables["super_chat_log"] = list(self.sc.values())
-        return Snapshot(month, stamp, base, tables, self.known_months(), recent_entries)
+        changed = {m for m in new_revisions.keys() | self.monthly_revisions.keys()
+                   if new_revisions.get(m) != self.monthly_revisions.get(m)}
+        self.monthly_revisions = new_revisions
+        return Snapshot(month, stamp, base, tables, self.known_months(), recent_entries, changed)
 
     def history(self, month: str) -> Snapshot:
         for attempt in range(3):
@@ -325,7 +361,11 @@ class SnapshotReader:
             try:
                 with self.transaction():
                     tables = {table: self.read_table(table, month) for table in MONTH_TABLES}
-                return Snapshot(month, stamp, self.base, tables, self.known_months())
+                    room_info = self.base.get("room_info")
+                    if room_info is None:
+                        room_info = self.query("SELECT * FROM room_info")
+                    base = {"room_info": room_info, **self._monthly_base(month)}
+                return Snapshot(month, stamp, base, tables, self.known_months())
             except pymysql.OperationalError as exc:
                 # MySQL 5.7 rejects an archive created after the read view (1412).
                 # transaction() closed the failed connection. Retry the WHOLE

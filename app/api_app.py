@@ -53,6 +53,7 @@ from sqlalchemy import Column, and_, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as OrmSession
 
+from .data_types import valid_room_id
 from . import config, danmaku_metrics, health_check, room_config, room_visibility, rounded_concurrency, runtime_state
 from .api_cache_http import (
     GIFT_PATH,
@@ -214,7 +215,11 @@ def _serialize_entry_rows(rows: list[dict]) -> list[dict]:
 
 def _read_entry_response(store, query: _EntryQuery) -> bytes:
     path = RECENT_PATH if query.mode == "cache" else ENTRY_PATH
-    cached = json.loads(gzip.decompress(store.read(query.month, path)))
+    if query.mode == "cache":
+        body = store.read(query.month, path)
+    else:
+        body = store.read_entry_slice(query.month, path, query.mode, query.identity)
+    cached = json.loads(gzip.decompress(body))
     if not isinstance(cached, dict) or not isinstance(cached.get("items"), list):
         raise CacheUnavailable("invalid entry snapshot")
     rows = cached["items"]
@@ -532,14 +537,14 @@ def _parse_room_payload(payload: RoomPayload) -> tuple[int | None, str | None, s
     if room_id_raw is None:
         return None, None, "room_id 必填"
     match room_id_raw:
-        case str() | int() | float():
+        case str() | int() if type(room_id_raw) in (str, int):
             try:
                 room_id = int(room_id_raw)
             except ValueError:
                 return None, None, "room_id 必须为整数"
         case _:
             return None, None, "room_id 必须为整数"
-    if room_id <= 0:
+    if not valid_room_id(room_id):
         return None, None, "room_id 必须为正整数"
     if anchor_raw is None:
         return room_id, None, "room_anchors 必填"
@@ -977,9 +982,9 @@ def get_stats_current_month(_: None = Depends(report_admission), *, light: str |
                 "anchor_name": anchor_name,
                 "attention": attention,
                 "status": status_val,
-                "gift": g,
-                "guard": gd,
-                "super_chat": sc,
+                "gift": float(g),
+                "guard": float(gd),
+                "super_chat": float(sc),
                 "payer_count": payer_count,
                 "steel_coin_count": steel_coin_count,
                 "blind_box_count": bb_count,
@@ -1117,9 +1122,9 @@ def get_stats_by_month(request: Request, _: None = Depends(report_admission)):
                     "anchor_name": anchor_name,
                     "attention": attention,
                     "status": status_val,
-                    "gift": g,
-                    "guard": gd,
-                    "super_chat": sc,
+                    "gift": float(g),
+                    "guard": float(gd),
+                    "super_chat": float(sc),
                     "payer_count": payer_count,
                     **danmaku_metrics.monthly_report(rsm, room_id, m, current=is_current_month(m)),
                     "steel_coin_count": steel_coin_count,
@@ -1158,7 +1163,7 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
         room_id = int(request.query_params.get("room_id", "0"))
     except ValueError:
         return JSONResponse({"error": "room_id 参数无效"}, status_code=400)
-    if room_id <= 0:
+    if not valid_room_id(room_id):
         return JSONResponse({"error": "room_id 必填且需为正整数"}, status_code=400)
 
     month_param = request.query_params.get("month")
@@ -1200,9 +1205,9 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                         "start_time": r.start_time.strftime("%Y-%m-%d %H:%M:%S"),
                         "end_time": _format_optional_timestamp(r.end_time),
                         "title": r.title,
-                        "gift": r.gift,
-                        "guard": r.guard,
-                        "super_chat": r.super_chat,
+                        "gift": float(r.gift or 0),
+                        "guard": float(r.guard or 0),
+                        "super_chat": float(r.super_chat or 0),
                         "payer_count": getattr(r, "payer_count", 0) or 0,
                         **danmaku_metrics.report(r, f"session:{r.id}", live=r.end_time is None or getattr(r, "danmaku_status", None) == "pending"),
                         "blind_box_count": r.blind_box_count,
@@ -1261,9 +1266,9 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                             "start_time": row[1].strftime("%Y-%m-%d %H:%M:%S"),
                             "end_time": (row[2].strftime("%Y-%m-%d %H:%M:%S") if row[2] else None),
                             "title": row[3],
-                            "gift": row[4],
-                            "guard": row[5],
-                            "super_chat": row[6],
+                            "gift": float(row[4] or 0),
+                            "guard": float(row[5] or 0),
+                            "super_chat": float(row[6] or 0),
                             "payer_count": row[26] or 0,
                             **danmaku_metrics.report(metrics_row, f"session:{row[0]}", live=row[2] is None or metrics_row.danmaku_status == "pending"),
                             "blind_box_count": row[7],
@@ -1304,9 +1309,9 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                             "start_time": r.start_time.strftime("%Y-%m-%d %H:%M:%S"),
                         "end_time": _format_optional_timestamp(r.end_time),
                             "title": r.title,
-                            "gift": r.gift,
-                            "guard": r.guard,
-                            "super_chat": r.super_chat,
+                            "gift": float(r.gift or 0),
+                            "guard": float(r.guard or 0),
+                            "super_chat": float(r.super_chat or 0),
                             "payer_count": getattr(r, "payer_count", 0) or 0,
                             **danmaku_metrics.report(r, f"session:{r.id}", live=r.end_time is None or getattr(r, "danmaku_status", None) == "pending"),
                             "blind_box_count": r.blind_box_count,
@@ -1356,7 +1361,7 @@ def get_attention_logs(request: Request, _: None = Depends(report_admission)):
         room_id = int(request.query_params.get("room_id", "0"))
     except ValueError:
         return JSONResponse({"error": "room_id 参数无效"}, status_code=400)
-    if room_id <= 0:
+    if not valid_room_id(room_id):
         return JSONResponse({"error": "room_id 必填且需为正整数"}, status_code=400)
 
     month_param = request.query_params.get("month")
@@ -1478,7 +1483,7 @@ def get_sc_logs(request: Request, _: None = Depends(report_admission)):
         room_id = int(room_id_str)
     except ValueError:
         return JSONResponse({"error": "room_id 参数无效"}, status_code=400)
-    if room_id <= 0:
+    if not valid_room_id(room_id):
         return JSONResponse({"error": "room_id 必须为正整数"}, status_code=400)
 
     month_raw = request.query_params.get("month")
@@ -1522,7 +1527,7 @@ def get_sc_logs(request: Request, _: None = Depends(report_admission)):
                 "send_time": row.send_time.strftime("%Y-%m-%d %H:%M:%S"),
                 "uname": row.uname,
                 "uid": row.uid,
-                "price": row.price,
+                "price": float(row.price),
                 "message": row.message,
             }
             for row in rows

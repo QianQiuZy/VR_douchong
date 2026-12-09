@@ -1,8 +1,9 @@
 import datetime
 
-from sqlalchemy import BigInteger, Column, DateTime, Float, Index, Integer, Numeric, String, Text
+from sqlalchemy import BigInteger, Column, DateTime, Index, Integer, Numeric, String, Text
 
 from .. import DanmakuBucketTarget, DanmakuCounts
+from ..data_types import MONEY, ROOM_ID
 from ..database import Base
 from ..repositories.live_session_snapshots import (
     add_danmaku_by_id,
@@ -33,13 +34,13 @@ class LiveSession(Base):
 
     __tablename__ = "live_session"
     id = Column(Integer, primary_key=True, autoincrement=True)
-    room_id = Column(Integer, nullable=False, index=True)
+    room_id = Column(ROOM_ID, nullable=False, index=True)
     start_time = Column(DateTime, nullable=False)
     end_time = Column(DateTime, nullable=True)
     title = Column(String(255), default="", nullable=False)
-    gift = Column(Float, default=0.0, nullable=False)
-    guard = Column(Float, default=0.0, nullable=False)
-    super_chat = Column(Float, default=0.0, nullable=False)
+    gift = Column(MONEY, default=0, nullable=False)
+    guard = Column(MONEY, default=0, nullable=False)
+    super_chat = Column(MONEY, default=0, nullable=False)
     month = Column(String(6), nullable=False, index=True)
     blind_box_count = Column(Integer, default=0, nullable=False)
     blind_box_profit = Column(Integer, default=0, nullable=False)
@@ -168,11 +169,11 @@ class SuperChatLog(Base):
 
     __tablename__ = "super_chat_log"
     id = Column(Integer, primary_key=True, autoincrement=True)
-    room_id = Column(Integer, nullable=False, index=True)
+    room_id = Column(ROOM_ID, nullable=False, index=True)
     uname = Column(String(100), nullable=False)
     uid = Column(BigInteger, nullable=False)
     send_time = Column(DateTime, nullable=False, index=True)
-    price = Column(Float, nullable=False)
+    price = Column(MONEY, nullable=False)
     message = Column(String(500), nullable=False)
     __table_args__ = (
         Index("idx_scl_room_time", "room_id", "send_time"),
@@ -193,13 +194,13 @@ class LiveSession15mStats(Base):
     __tablename__ = "live_session_15m_stats"
     session_id = Column(Integer, primary_key=True)
     bucket_index = Column(Integer, primary_key=True)
-    room_id = Column(Integer, nullable=False, index=True)
+    room_id = Column(ROOM_ID, nullable=False, index=True)
     month = Column(String(6), nullable=False, index=True)
     start_time = Column(DateTime, nullable=False)
     end_time = Column(DateTime, nullable=False)
-    gift = Column(Float, default=0.0, nullable=False)
-    guard = Column(Float, default=0.0, nullable=False)
-    super_chat = Column(Float, default=0.0, nullable=False)
+    gift = Column(MONEY, default=0, nullable=False)
+    guard = Column(MONEY, default=0, nullable=False)
+    super_chat = Column(MONEY, default=0, nullable=False)
     blind_box_count = Column(Integer, default=0, nullable=False)
     blind_box_profit = Column(Integer, default=0, nullable=False)
     danmaku_count = Column(Integer, default=0, nullable=False)
@@ -250,6 +251,7 @@ class LiveSession15mStats(Base):
         sample_count: int,
         payer_count: int,
         concurrency_total: int | None = None,
+        preserve_payments: bool = False,
     ) -> bool:
         return upsert_stats(
             cls,
@@ -273,5 +275,6 @@ class LiveSession15mStats(Base):
             max_concurrency=max_concurrency,
             sample_count=sample_count,
             concurrency_total=concurrency_total,
+            preserve_payments=preserve_payments,
             payer_count=payer_count,
         )

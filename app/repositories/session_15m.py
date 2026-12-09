@@ -11,9 +11,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .. import DanmakuBucketTarget, DanmakuCounts
 from .. import danmaku_metrics, rounded_concurrency
+from ..data_types import money
 from ..database import Session
 from .danmaku import claim_batch, claim_replay, increments, upsert_fields
 from .history import notify_history_change
+from .metric_archive import remember
 from .tables import month_str, normalize_month_code
 
 logger = logging.getLogger(__name__)
@@ -82,6 +84,8 @@ def save_opening_payments(session_id, room_id, token, groups, session_size, buck
             row.end_time = max(row.end_time, group.last_event) if has_metrics else group.last_event
             row.payer_count = max(row.payer_count or 0, bucket_sizes.get(target.bucket_index, 0))
             for field, delta in group.amounts.items():
+                if field in ("gift", "guard", "super_chat"):
+                    delta = money(delta)
                 setattr(row, field, (getattr(row, field) or 0) + delta)
                 setattr(parent, field, getattr(parent, field) + delta)
 
@@ -109,8 +113,10 @@ def upsert_stats(
     sample_count: int,
     payer_count: int,
     concurrency_total: int | None = None,
+    preserve_payments: bool = False,
 ) -> bool:
     """Replace one completed bucket idempotently."""
+    gift, guard, super_chat = map(money, (gift, guard, super_chat))
     session = Session()
     try:
         values = {
@@ -143,6 +149,9 @@ def upsert_stats(
             for key, value in values.items()
             if key not in {"session_id", "bucket_index", "danmaku_user_count", *DANMAKU_COLUMNS}
         }
+        if preserve_payments:
+            for name in ("gift", "guard", "super_chat", "blind_box_count", "blind_box_profit", "payer_count"):
+                replace.pop(name)
         archived = _find_archived_bucket(session, month, session_id, bucket_index)
         if archived is None:
             session.execute(insert(model).values(**values).on_duplicate_key_update(**replace))
@@ -215,12 +224,18 @@ def _add_to_archived_bucket(session, target: DanmakuBucketTarget, counts: Danmak
         deltas["emoticon"] = counts.emoticon
     if counts.audience is not None and "danmaku_user_count" in available:
         # The total assignment above has already applied this delta.
-        assignments += ", danmaku_user_count = CASE WHEN danmaku_count = :covered_total THEN :senders END"
+        assignments += ", danmaku_user_count = CASE WHEN danmaku_count = :covered_total THEN :senders ELSE danmaku_user_count END"
         deltas.update(covered_total=counts.audience.total, senders=counts.audience.count)
     session.execute(text(
         f"UPDATE `{archive}` SET {assignments} WHERE session_id = :session_id "
         "AND bucket_index = :bucket_index"
     ), {**deltas, "session_id": target.session_id, "bucket_index": target.bucket_index})
+    if counts.audience is not None:
+        covered = session.execute(text(
+            f"SELECT danmaku_count FROM `{archive}` WHERE session_id=:sid AND bucket_index=:index"
+        ), {"sid": target.session_id, "index": target.bucket_index}).scalar()
+        if covered and covered == counts.audience.total:
+            remember(session, "bucket", {f"bucket:{target.session_id}:{target.bucket_index}": covered})
     return True
 
 

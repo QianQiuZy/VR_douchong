@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from itertools import islice
 from typing import TypeGuard
 
-from . import bilibili_gateway, room_config, runtime_state
+from . import bilibili_gateway, room_config, runtime_state, ws_metric_sampling
 
 BATCH_SIZE = 100
 
@@ -98,6 +98,7 @@ class LiveStatusPoller:
                 self.missing_uids.set()
             if not rooms:
                 await asyncio.sleep(1)
+            rooms.sort(key=lambda room: not ws_metric_sampling.status_priority(room))
             for offset in range(0, len(rooms), BATCH_SIZE):
                 next_request = loop.time() + 15
                 await self._check_base(rooms[offset:offset + BATCH_SIZE])

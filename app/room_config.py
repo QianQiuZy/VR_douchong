@@ -5,6 +5,7 @@ import logging
 import os
 
 from . import runtime_state
+from .data_types import valid_room_id
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +34,14 @@ def load_rooms_config() -> None:
     normalized_anchors: dict[int, str] = {}
     for room_id in room_ids:
         try:
-            normalized_ids.append(int(room_id))
+            if type(room_id) in (int, str) and valid_room_id(int(room_id)):
+                normalized_ids.append(int(room_id))
         except (TypeError, ValueError):
             continue
     for room_id, anchor_name in room_anchors.items():
         try:
-            normalized_anchors[int(room_id)] = "" if anchor_name is None else str(anchor_name)
+            if valid_room_id(int(room_id)):
+                normalized_anchors[int(room_id)] = "" if anchor_name is None else str(anchor_name)
         except (TypeError, ValueError):
             continue
     for room_id in normalized_ids:
@@ -80,6 +83,8 @@ def get_room_anchor_name(room_id: int) -> str:
 
 
 def add_room(room_id: int, anchor_name: str) -> bool:
+    if not valid_room_id(room_id):
+        return False
     with runtime_state.ROOM_CONFIG_LOCK:
         if room_id in runtime_state.ROOM_IDS:
             return False

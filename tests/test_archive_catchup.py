@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from asyncio import CancelledError, Queue
 
@@ -75,7 +76,7 @@ def test_catchup_waits_for_session_writes_but_not_monthly_only_writes(monkeypatc
     assert archived == ([] if session_pending else [None])
 
 
-def test_catchup_skips_when_end_snapshot_queue_cannot_drain(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_catchup_ignores_unrelated_worker_backlog(monkeypatch: pytest.MonkeyPatch) -> None:
     # Given: an end-snapshot task with no consumer and an expired drain budget.
     queue: Queue[tuple[int, int, str]] = Queue()
     queue.put_nowait((10, 123, "end"))
@@ -90,11 +91,12 @@ def test_catchup_skips_when_end_snapshot_queue_cannot_drain(monkeypatch: pytest.
     monkeypatch.setattr(bootstrap, "SESSION_ARCHIVE_DRAIN_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(bootstrap.archive_service, "archive_live_session", archive)
 
-    # When: the real catchup entry cannot complete its snapshot barrier.
+    # When: archived sessions have no unfinished end-snapshot task.
     anyio.run(bootstrap._archive_closed_sessions)
 
-    # Then: neither parent nor child archival is allowed to run.
-    assert archived == []
+    # Then: unrelated queue backlog cannot postpone the archive.
+    assert archived == [None]
+    assert queue.qsize() == 1
 
 
 def test_session_finalized_after_snapshot_waits_for_the_next_archive_pass(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,7 +109,8 @@ def test_session_finalized_after_snapshot_waits_for_the_next_archive_pass(monkey
         return len(migrated)
 
     async def dispatch(job, month, **kwargs):
-        closed.add(2)
+        if job is bootstrap.archive_service.archive_live_session:
+            closed.add(2)
         return job(month, **kwargs)
 
     monkeypatch.setattr(runtime_state, "GUARD_FANS_QUEUE", Queue())
@@ -115,10 +118,33 @@ def test_session_finalized_after_snapshot_waits_for_the_next_archive_pass(monkey
     monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
     monkeypatch.setattr(bootstrap.archive_service, "closed_session_ids", lambda _cutoff: tuple(sorted(closed)), raising=False)
     monkeypatch.setattr(bootstrap.archive_service, "archive_live_session", archive)
-    monkeypatch.setattr(bootstrap.asyncio, "to_thread", dispatch)
+    monkeypatch.setattr(bootstrap, "_archive_io", dispatch)
 
     # When: a session finishes between the snapshot barrier and the SQL worker.
     anyio.run(bootstrap._archive_closed_sessions)
 
     # Then: its queued end snapshots cannot be lost to this archive pass.
     assert migrated == [1]
+
+
+def test_catchup_waits_only_for_the_actual_pending_snapshot(monkeypatch):
+    from types import SimpleNamespace
+
+    archived = []
+    monkeypatch.setattr(bootstrap.archive_service, "closed_session_ids", lambda _: (123, 456))
+    monkeypatch.setattr(bootstrap.archive_service, "archive_live_session",
+                        lambda *a, **kw: archived.extend(kw["session_ids"]))
+    monkeypatch.setattr(bootstrap, "SESSION_ARCHIVE_DRAIN_TIMEOUT_SECONDS", 0)
+
+    async def check():
+        task = asyncio.create_task(asyncio.Event().wait())
+        runtime_state.SESSION_END_SNAPSHOTS[123] = SimpleNamespace(task=task)
+        try:
+            await bootstrap._archive_closed_sessions()
+            assert archived == [456]
+            assert not task.done()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(check())

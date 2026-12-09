@@ -510,12 +510,9 @@ def test_ws_replay_uses_shanghai_time_under_utc_host(monkeypatch):
     runtime_state.await_live_segment(room)
     metrics_runtime.start_session(room, room, start)
     replayed = []
-    monkeypatch.setattr(event_ingestion, "queue_opening_payments", lambda _, groups: replayed.extend(groups.values()))
+    monkeypatch.setattr(event_ingestion, "persist_payment", replayed.append)
     handler = event_ingestion.MyHandler()
     client = SimpleNamespace(room_id=room)
-    monkeypatch.setattr(handler, "_record_payment_metrics", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion, "record_whale_revenue", lambda *args: None)
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", lambda *args, **kwargs: None)
 
     try:
         with monkeypatch.context() as utc:
@@ -535,7 +532,8 @@ def test_ws_replay_uses_shanghai_time_under_utc_host(monkeypatch):
     finally:
         time.tzset()
 
-    group, = replayed
-    assert group.amounts == {"gift": 1.0}
-    assert group.last_event == start
-    assert group.uids == {1}
+    original, future, attachment = replayed
+    assert original.target is None and future.target is None
+    assert attachment.token == original.token
+    assert (attachment.event_time, attachment.coins, attachment.uid) == (start, 1000, 1)
+    assert attachment.target.bucket_index == 0

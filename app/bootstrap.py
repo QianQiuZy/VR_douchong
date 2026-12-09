@@ -26,15 +26,18 @@ import logging
 import signal
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import api_app, archive_service, event_ingestion, monitoring_jobs, runtime_state
-from . import danmaku_metrics, danmaku_recovery
+from . import danmaku_metrics, danmaku_recovery, payment_writer
 from .danmaku_archive import archive_danmaku_metrics
 from .config import APP_HOST, APP_PORT
 from .database import create_schema, ensure_runtime_schema, log_pool_status
 from .logging_setup import configure_logging
+from .metric_archive_retention import refresh_retention
 from .metrics_runtime import checkpoint_session, load_opening_payments, retry_failed_buckets
 from .models import LiveSession, RoomInfo
 from .whale_archive import archive_whale_month
@@ -45,6 +48,12 @@ POOL_STATUS_INTERVAL_SECONDS = 300
 SESSION_ARCHIVE_INTERVAL_SECONDS = 300
 SESSION_ARCHIVE_GRACE_SECONDS = 600
 SESSION_ARCHIVE_DRAIN_TIMEOUT_SECONDS = 120
+_archive_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive-db")
+
+
+async def _archive_io(fn, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_archive_executor, partial(fn, *args, **kwargs))
 
 
 # ------------------ time helpers ------------------ #
@@ -78,7 +87,7 @@ async def _archive_month(target_month: str | None = None) -> None:
         archive_danmaku_metrics,
     ):
         try:
-            await asyncio.to_thread(archive_job, target_month)
+            await _archive_io(archive_job, target_month)
         except Exception as exc:
             logger.exception(
                 "[archive] job failed; continuing job=%s error_type=%s",
@@ -95,46 +104,54 @@ async def _archive_month(target_month: str | None = None) -> None:
             type(exc).__name__,
             exc_info=False,
         )
+    await _refresh_retention()
     log_pool_status("monthly_archive")
 
 
 async def _archive_closed_sessions(target_month: str | None = None) -> None:
     cutoff = _now() - datetime.timedelta(seconds=SESSION_ARCHIVE_GRACE_SECONDS)
     try:
-        session_ids = archive_service.closed_session_ids(cutoff)
+        session_ids = await _archive_io(archive_service.closed_session_ids, cutoff)
     except SQLAlchemyError as exc:
         logger.error("[archive] 读取候选场次失败 error_type=%s", type(exc).__name__)
         return
     if not session_ids:
         return
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(
-                runtime_state.GUARD_FANS_QUEUE.join(), runtime_state.ATTENTION_QUEUE.join(),
-                *(asyncio.shield(snapshot.task)
-                  for session_id in session_ids
-                  if (snapshot := runtime_state.SESSION_END_SNAPSHOTS.get(session_id)) is not None
-                  and snapshot.task is not None),
-            ),
-            timeout=SESSION_ARCHIVE_DRAIN_TIMEOUT_SECONDS,
-        )
-    except TimeoutError:
-        logger.warning("[archive] 结束快照队列未排空，暂缓场次归档")
+    tasks = {
+        session_id: snapshot.task for session_id in session_ids
+        if (snapshot := runtime_state.SESSION_END_SNAPSHOTS.get(session_id)) is not None
+        and snapshot.task is not None and not snapshot.task.done()
+    }
+    if tasks:
+        _, pending = await asyncio.wait(tasks.values(), timeout=SESSION_ARCHIVE_DRAIN_TIMEOUT_SECONDS)
+        waiting = {session_id for session_id, task in tasks.items() if task in pending}
+        if waiting:
+            logger.warning("[archive] 候选场次结束快照待完成 sessions=%s", sorted(waiting))
+            session_ids = set(session_ids) - waiting
+    pending_danmaku = {
+        session_id for pending in runtime_state.DANMAKU_PENDING.values() for session_id in pending.sessions
+    } | {
+        target.session_id for pending in runtime_state.DANMAKU_PENDING.values() for target in pending.buckets
+    }
+    session_ids = set(session_ids) - pending_danmaku
+    if not session_ids:
         return
-    for room_id in tuple(runtime_state.DANMAKU_PENDING):
-        monitoring_jobs.flush_pending_danmaku_for_room(room_id)
-    if any(pending.sessions or pending.buckets for pending in runtime_state.DANMAKU_PENDING.values()):
-        logger.warning("[archive] 场次弹幕仍待写入，暂缓场次归档")
-        return
     try:
-        await asyncio.to_thread(archive_service.archive_live_session, target_month, end_time_before=cutoff, session_ids=session_ids)
+        await _archive_io(archive_service.archive_live_session, target_month, end_time_before=cutoff, session_ids=tuple(sorted(session_ids)))
     except Exception as exc:
         logger.exception("[archive] 场次补归档失败 error_type=%s", type(exc).__name__, exc_info=False)
 
 
+async def _refresh_retention() -> None:
+    try:
+        await _archive_io(refresh_retention)
+    except Exception as exc:
+        logger.warning("[archive] Redis保留期登记待重试 error_type=%s", type(exc).__name__)
+
+
 async def _retry_danmaku_settlement() -> None:
     try:
-        await asyncio.to_thread(archive_danmaku_metrics, None)
+        await _archive_io(archive_danmaku_metrics, None)
     except Exception as exc:
         logger.warning("[archive] 弹幕结算待重试 error_type=%s", type(exc).__name__)
 
@@ -196,9 +213,14 @@ async def monthly_reset_scheduler() -> None:
         wake_at = min(target, now + datetime.timedelta(seconds=SESSION_ARCHIVE_INTERVAL_SECONDS))
         await _sleep_until(wake_at)
         if _now() < target:
-            await asyncio.to_thread(archive_service.archive_room_entry_log)
+            await _archive_io(archive_service.archive_room_entry_log)
             await _retry_danmaku_settlement()
             await _archive_closed_sessions()
+            try:
+                await _archive_io(archive_whale_month)
+            except Exception as exc:
+                logger.warning("[archive] 鲸鱼归档待重试 error_type=%s", type(exc).__name__)
+            await _refresh_retention()
             continue
         previous_month = _month_str_now_at(target - datetime.timedelta(days=1))
         drift_seconds = max(0.0, (_now() - target).total_seconds())
@@ -275,6 +297,10 @@ async def main() -> None:
     init_session()
     monitoring_jobs.load_cached_room_uids()
     await asyncio.to_thread(event_ingestion.entry_monitor.reload)
+    payments = payment_writer.PaymentWriter()
+    await payments.start()
+    payment_writer.writer = payments
+    danmaku_recovery.start_collection()
     entry_worker = asyncio.create_task(event_ingestion.entry_monitor.worker(), name="entry-writer")
     connections = asyncio.create_task(_run_clients_and_attention(attention_ready), name="startup-connections")
 
@@ -305,10 +331,13 @@ async def main() -> None:
         await asyncio.gather(*workers, return_exceptions=True)
         await asyncio.gather(*(client.stop_and_close() for client in tuple(runtime_state.ROOM_CLIENTS.values())),
                              return_exceptions=True)
+        await danmaku_recovery.stop_collection()
+        await payments.close()
+        payment_writer.writer = None
         for room_id in tuple(runtime_state.WS_EVENT_BUFFERS):
             runtime_state.take_ws_buffer(room_id)
         try:
-            danmaku_recovery.capture(tuple(runtime_state.DANMAKU_PENDING))
+            await asyncio.to_thread(danmaku_recovery.capture, tuple(runtime_state.DANMAKU_PENDING))
         except (OSError, sqlite3.Error):
             logger.exception("[DanmakuRecovery] 退出暂存失败，将直接落库后重试")
         await event_ingestion.entry_monitor.flush()
@@ -319,8 +348,8 @@ async def main() -> None:
         await asyncio.gather(*snapshot_tasks, return_exceptions=True)
         runtime_state.SESSION_END_SNAPSHOTS.clear()
         try:
-            _flush_active_metrics(_now())
-            danmaku_recovery.capture(tuple(runtime_state.DANMAKU_PENDING))
+            await asyncio.to_thread(_flush_active_metrics, _now())
+            await asyncio.to_thread(danmaku_recovery.capture, tuple(runtime_state.DANMAKU_PENDING))
             await danmaku_recovery.drain(5)
         finally:
             if runtime_state.aiohttp_session:

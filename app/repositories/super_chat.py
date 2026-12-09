@@ -4,6 +4,7 @@ import logging
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from ..data_types import money
 from ..database import Session
 from .history import notify_history_change
 from .tables import ensure_sc_archive_table, is_current_month, month_str, sc_log_table_name
@@ -52,7 +53,7 @@ def log_super_chat(
                 room_id=room_id,
                 uname=uname or "",
                 uid=int(uid or 0),
-                price=float(price or 0.0),
+                price=money(price or 0),
                 message=content or "",
                 send_time=final_time,
             ))
@@ -69,7 +70,7 @@ def log_super_chat(
                     "uname": uname or "",
                     "uid": int(uid or 0),
                     "send_time": final_time,
-                    "price": float(price or 0.0),
+                    "price": money(price or 0),
                     "message": content or "",
                 },
             )

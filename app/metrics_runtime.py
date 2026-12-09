@@ -8,6 +8,9 @@ import sqlite3
 import threading
 from collections import deque
 from dataclasses import dataclass, replace
+from decimal import Decimal
+
+from .data_types import money
 from uuid import uuid4
 
 from redis import RedisError
@@ -35,9 +38,9 @@ class _Bucket:
     month: str
     bucket_index: int
     start_time: datetime.datetime
-    gift: float = 0.0
-    guard: float = 0.0
-    super_chat: float = 0.0
+    gift: Decimal = Decimal(0)
+    guard: Decimal = Decimal(0)
+    super_chat: Decimal = Decimal(0)
     blind_box_count: int = 0
     blind_box_profit: int = 0
     concurrency_total: int = 0
@@ -45,6 +48,7 @@ class _Bucket:
     max_concurrency: int = 0
     payer_count: int = 0
     dirty: bool = False
+    payment_dirty: bool = False
     included_payment_token: str | None = None
 
     @property
@@ -184,10 +188,10 @@ def current_bucket_index(
         bucket = _buckets.get(session_id)
         if bucket is None:
             return None
-        if event_time is None or event_time < bucket.start_time:
+        if event_time is None:
             return bucket.bucket_index
         elapsed = int((event_time - bucket.start_time).total_seconds())
-        return bucket.bucket_index + max(0, elapsed // BUCKET_SECONDS)
+        return max(0, bucket.bucket_index + elapsed // BUCKET_SECONDS)
 
 
 def _new_bucket(previous: _Bucket) -> _Bucket:
@@ -230,6 +234,7 @@ def _flush(bucket: _Bucket, end_time: datetime.datetime) -> bool:
         sample_count=bucket.sample_count,
         concurrency_total=bucket.concurrency_total,
         payer_count=bucket.payer_count,
+        preserve_payments=not bucket.payment_dirty,
     ):
         logger.error(
             "[LiveSession15m] 区间写入失败 session_id=%s bucket=%s",
@@ -272,9 +277,9 @@ def _advance(bucket: _Bucket, event_time: datetime.datetime) -> _Bucket:
 def record_payment(
     session_id: int,
     event_time: datetime.datetime,
-    gift: float = 0.0,
-    guard: float = 0.0,
-    super_chat: float = 0.0,
+    gift: Decimal = Decimal(0),
+    guard: Decimal = Decimal(0),
+    super_chat: Decimal = Decimal(0),
     blind_box_count: int = 0,
     blind_box_profit: int = 0,
     payer_added: bool = False,
@@ -285,9 +290,10 @@ def record_payment(
         if bucket is None:
             return
         bucket = _advance(bucket, event_time)
-        bucket.gift += gift
-        bucket.guard += guard
-        bucket.super_chat += super_chat
+        bucket.gift += money(gift)
+        bucket.guard += money(guard)
+        bucket.super_chat += money(super_chat)
+        bucket.payment_dirty = True
         bucket.blind_box_count += int(blind_box_count)
         bucket.blind_box_profit += int(blind_box_profit)
         bucket.payer_count += int(payer_added)

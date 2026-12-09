@@ -758,15 +758,15 @@ def test_startup_inventory_reconciles_explicit_offline_at_last_observation(durat
     client = SimpleNamespace(room_id=ROOM)
     handler = MyHandler()
     assert handler._resolve_session(client, None, last_seen) is None
-    monthly, daily = Mock(), Mock()
-    monkeypatch.setattr(event_ingestion, "record_whale_revenue", Mock())
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", monthly)
-    monkeypatch.setattr(RoomLiveStats, "add_metrics", daily)
+    captured = Mock()
+    monkeypatch.setattr(event_ingestion, "persist_payment", captured)
     for method in ("add_values_by_id", "add_values_by_room_open", "find_open_session"):
         monkeypatch.setattr(LiveSession, method, Mock(side_effect=AssertionError("offline session write")))
     handler._record_gift(client, "test", 1, 1000, event_time=last_seen)
-    monthly.assert_called_once_with(ROOM, "202610", gift=1)
-    assert daily.call_args.kwargs["gift"] == 1
+    captured.assert_called_once()
+    event = captured.call_args.args[0]
+    assert (event.room_id, event.event_time, event.coins) == (ROOM, last_seen, 1000)
+    assert event.target is None
     with factory() as sql:
         assert sql.get(LiveSession, sid).end_time == (last_seen if elapsed > 180 else None)
     assert runtime_state.PENDING_SESSION_ENDS.get(ROOM) == (None if elapsed > 180 else last_seen)

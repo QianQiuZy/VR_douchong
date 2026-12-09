@@ -13,6 +13,8 @@ import pytest
 import redis
 from fastapi.testclient import TestClient
 
+from conftest import mock_memory_usage
+
 from app import api_app, config, event_ingestion, gift, room_config, room_visibility, runtime_state
 from app.api_cache_payloads import PayloadBuilder
 from app.api_cache_source import BASE_TABLES, MONTH_TABLES, Snapshot
@@ -50,11 +52,7 @@ def test_red_pockets_follow_room_visibility_and_remain_exclusive_to_cache_one(pu
 @pytest.fixture
 def published(monkeypatch, isolated_room_visibility):
     client = isolated_room_visibility.client
-    monkeypatch.setattr(
-        client,
-        "memory_usage",
-        lambda key: sum(len(k) + len(v) for k, v in client.hgetall(key).items()),
-    )
+    mock_memory_usage(client, monkeypatch)
     store = CacheStore(client, prefix="test:reports")
     assert store.acquire()
     monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
@@ -265,23 +263,11 @@ def test_hide_does_not_touch_collection_or_configuration(published, monkeypatch)
     client = SimpleNamespace(room_id=ROOM)
     monkeypatch.setattr(runtime_state, "CURRENT_SESSIONS", {ROOM: 9})
     monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {ROOM: client})
-    monkeypatch.setattr(
-        event_ingestion.RoomStatsMonthly,
-        "add_amounts",
-        lambda *a, **kw: calls.append(("monthly", a, kw)),
-    )
-    monkeypatch.setattr(
-        event_ingestion.LiveSession,
-        "add_values_by_id",
-        lambda *a, **kw: calls.append(("session", a, kw)),
-    )
-    monkeypatch.setattr(
-        event_ingestion.RoomLiveStats,
-        "add_metrics",
-        lambda *a, **kw: calls.append(("daily", a, kw)),
-    )
-    monkeypatch.setattr(event_ingestion, "register_payer", lambda *a, **kw: None)
-    monkeypatch.setattr(event_ingestion, "record_payment", lambda *a, **kw: None)
+    from app import metrics_runtime
+
+    monkeypatch.setattr(metrics_runtime, "_buckets", {})
+    metrics_runtime.start_session(9, ROOM, datetime.datetime(2026, 1, 1))
+    monkeypatch.setattr(event_ingestion, "persist_payment", calls.append)
     ids = room_config.get_room_ids()
     config_bytes = Path(runtime_state.ROOMS_JSON_PATH).read_bytes()
     assert published.http.post(HIDE, json={"room_id": ROOM}, headers=AUTH).status_code == 200
@@ -291,8 +277,8 @@ def test_hide_does_not_touch_collection_or_configuration(published, monkeypatch)
             coin_type="gold", total_price=2000, total_coin=2000, gift_name="test", num=2, uname="viewer", uid=1
         ),
     )
-    assert [name for name, *_ in calls] == ["monthly", "session", "daily"]
-    assert calls[0][2] == {"gift": 2.0}
+    event, = calls
+    assert (event.room_id, event.coins, event.target.session_id) == (ROOM, 2000, 9)
     assert runtime_state.CURRENT_SESSIONS == {ROOM: 9}
     assert runtime_state.ROOM_CLIENTS[ROOM] is client
     assert room_config.get_room_ids() == ids

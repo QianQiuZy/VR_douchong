@@ -18,6 +18,8 @@ from fastapi.testclient import TestClient
 from pymysql.constants import COMMAND
 from starlette.requests import Request
 
+from conftest import mock_memory_usage
+
 from app import api_app, config, gift, room_config, runtime_state, whale_metrics
 from app.api_cache import ApiCache, invalidate_history
 from app.api_cache_http import CacheMiddleware, accepts_gzip, client_ip
@@ -52,12 +54,7 @@ def isolate_whale_metrics(monkeypatch):
 def store(monkeypatch):
     client = fakeredis.FakeRedis()
 
-    # fakeredis does not implement MEMORY USAGE; production Redis is covered by
-    # the opt-in integration suite with the actual command and the same Lua scripts.
-    def memory_usage(key):
-        return sum(len(k) + len(v) for k, v in client.hgetall(key).items())
-
-    monkeypatch.setattr(client, "memory_usage", memory_usage)
+    mock_memory_usage(client, monkeypatch)
     result = CacheStore(client, prefix="test:api")
     assert result.acquire()
     yield result
@@ -217,6 +214,16 @@ def test_annual_http_is_redis_only_and_retains_monthly_queries(annual_cache, mon
 def test_annual_parameter_errors_never_fall_back_to_current_month(store, monkeypatch, query):
     with app_client(store, monkeypatch) as client:
         assert client.get("/gift/by_month?" + query).status_code == 400
+
+
+def test_renamed_room_refreshes_history_summary_without_reading_history(annual_cache):
+    state = annual_cache
+    state.base["room_info"][0]["anchor_name"] = "Renamed"
+    state.cache.refresh_hot()
+    rows = json.loads(gzip.decompress(state.cache.store.read("202001", "/gift/by_month")))
+    assert next(row for row in rows if row["room_id"] == state.rid)["anchor_name"] == "Renamed"
+    assert annual_room(state.cache.store, "2020", state.rid)["anchor_name"] == "Renamed"
+    assert state.cache.reader.reads == []
 
 
 def test_annual_hot_updates_do_not_read_history_and_history_change_rebuilds_its_year(annual_cache):
@@ -986,6 +993,8 @@ def test_history_restarts_whole_snapshot_for_archive_ddl_but_bounds_retries(
         return stamps[-1]
 
     reader = SnapshotReader(store, threading.Event(), connect)
+    reader.base["room_info"] = []
+    monkeypatch.setattr(reader, "_monthly_base", lambda _: {table: [] for table in BASE_TABLES[1:]})
     monkeypatch.setattr(reader, "query", lambda *_args: [])
     monkeypatch.setattr(store, "clock", clock)
 

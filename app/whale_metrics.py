@@ -11,7 +11,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import redis
 
-from .config import REDIS_KEY_TTL_SECONDS, REDIS_URL
+from .config import REDIS_URL
+from .redis_retention import ARCHIVED_DETAIL_SECONDS
 
 RevenueType = Literal["gift", "guard", "super_chat"]
 _CATEGORY_FIELDS: Final[dict[RevenueType, str]] = {
@@ -22,27 +23,48 @@ _CATEGORY_FIELDS: Final[dict[RevenueType, str]] = {
 _KEY_PREFIX: Final = "vr:whale:v1"
 WHALE_TOTALS_PREFIX: Final = f"{_KEY_PREFIX}:totals"
 _UID_PREFIX: Final = f"{_KEY_PREFIX}:uid"
+_RANK_PREFIX: Final = f"{_KEY_PREFIX}:rank"
+_RECEIPTS: Final = f"{_KEY_PREFIX}:retention"
 _DEDUPE_PREFIX: Final = f"{_KEY_PREFIX}:dedupe"
 WHALE_STATE_PREFIX: Final = f"{_KEY_PREFIX}:state"
 logger = logging.getLogger(__name__)
 _FINALIZE_SCRIPT: Final = """
-if redis.call('HGET', KEYS[1], 'status') ~= 'archiving' then
+if redis.call('HGET', KEYS[4], 'status') ~= 'archiving' then
     return 0
 end
-redis.call('HSET', KEYS[1], 'status', 'archived')
+redis.call('HSET', KEYS[4], 'status', 'archived')
+redis.call('HSET', KEYS[6], KEYS[3], ARGV[1])
+for i = 1, 5 do redis.call('EXPIREAT', KEYS[i], ARGV[1]) end
 return 1
 """
-_RECORD_SCRIPT: Final = """
-local dedupe_key = KEYS[1]
-if redis.call('SISMEMBER', dedupe_key, ARGV[1]) == 1 then
+
+_MIGRATE_RANK: Final = """
+local function ensure_rank()
+    if redis.call('EXISTS', KEYS[5]) == 0 then
+        local spend = redis.call('HGETALL', KEYS[2])
+        for i = 1, #spend, 2 do
+            if tonumber(spend[i+1]) > 0 then
+                redis.call('ZADD', KEYS[5], spend[i+1], spend[i])
+            end
+        end
+        local ttl = redis.call('PTTL', KEYS[2])
+        if ttl >= 0 then redis.call('PEXPIRE', KEYS[5], ttl) end
+    end
+end
+"""
+
+_RECORD_SCRIPT: Final = _MIGRATE_RANK + """
+if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
     return 0
 end
-redis.call('SADD', dedupe_key, ARGV[1])
-local uid = ARGV[2]
-local amount = ARGV[3]
-local category = ARGV[4]
+if redis.call('EXISTS', KEYS[3]) == 0 and redis.call('HEXISTS', KEYS[6], KEYS[3]) == 1 then
+    return 0
+end
+ensure_rank()
+local uid, amount, category = ARGV[2], ARGV[3], ARGV[4]
 if uid ~= '0' then
     redis.call('HINCRBY', KEYS[2], uid, amount)
+    redis.call('ZADD', KEYS[5], redis.call('HGET', KEYS[2], uid), uid)
     redis.call('HINCRBY', KEYS[3], 'attributed_revenue', amount)
 else
     redis.call('HINCRBY', KEYS[3], 'unattributed_revenue', amount)
@@ -50,14 +72,36 @@ end
 redis.call('HINCRBY', KEYS[3], 'total_revenue', amount)
 redis.call('HINCRBY', KEYS[3], category, amount)
 redis.call('HINCRBY', KEYS[3], 'event_count', 1)
+redis.call('SADD', KEYS[1], ARGV[1])
 local state = redis.call('HGET', KEYS[4], 'status')
 if state == 'archiving' or state == 'archived' then
     redis.call('HSET', KEYS[4], 'status', 'dirty')
 end
-redis.call('EXPIRE', KEYS[1], ARGV[5])
-redis.call('EXPIRE', KEYS[2], ARGV[5])
-redis.call('EXPIRE', KEYS[3], ARGV[5])
-redis.call('EXPIRE', KEYS[4], ARGV[5])
+for i = 1, 5 do redis.call('PERSIST', KEYS[i]) end
+return 1
+"""
+
+_READ_SCRIPT: Final = _MIGRATE_RANK + """
+local total = redis.call('HGET', KEYS[3], 'total_revenue')
+if not total then return {} end
+local unattributed = redis.call('HGET', KEYS[3], 'unattributed_revenue') or '0'
+ensure_rank()
+local n = redis.call('ZCARD', KEYS[5])
+local limit = math.max(10, math.ceil(n / 100))
+local rank
+if tonumber(total) >= 9007199254740992 then
+    rank = redis.call('HGETALL', KEYS[2])
+else
+    rank = redis.call('ZREVRANGE', KEYS[5], 0, limit - 1, 'WITHSCORES')
+end
+return {total, unattributed, n, rank}
+"""
+
+_BEGIN_SCRIPT: Final = """
+local status = redis.call('HGET', KEYS[1], 'status')
+if status == 'archived' and redis.call('HEXISTS', KEYS[2], KEYS[3]) == 1 then return 0 end
+redis.call('HSET', KEYS[1], 'status', 'archiving')
+redis.call('PERSIST', KEYS[1])
 return 1
 """
 
@@ -114,7 +158,10 @@ def calculate_whale_metrics(
         ((int(uid), int(amount)) for uid, amount in payer_spend.items() if int(amount) > 0),
         key=lambda item: (-item[1], item[0]),
     )
-    payer_count = len(ranked)
+    return _calculate_ranked(ranked, len(ranked), total_revenue, unattributed_revenue)
+
+
+def _calculate_ranked(ranked, payer_count, total_revenue, unattributed_revenue) -> WhaleMetrics:
     safe_total = max(0, int(total_revenue))
     safe_unattributed = max(0, int(unattributed_revenue))
     safe_attributed = max(0, safe_total - safe_unattributed)
@@ -157,6 +204,12 @@ def _key(prefix: str, month: str, room_id: int) -> str:
     return f"{prefix}:{month}:{room_id}"
 
 
+def _keys(room_id: int, month: str) -> list[str]:
+    return [_key(prefix, month, room_id) for prefix in (
+        _DEDUPE_PREFIX, _UID_PREFIX, WHALE_TOTALS_PREFIX, WHALE_STATE_PREFIX, _RANK_PREFIX,
+    )] + [_RECEIPTS]
+
+
 def record_whale_revenue(
     room_id: int,
     month: str,
@@ -164,6 +217,8 @@ def record_whale_revenue(
     amount: int,
     event_key: str,
     revenue_type: RevenueType,
+    *,
+    strict: bool = False,
 ) -> bool:
     """Atomically deduplicate and add one event to the Redis month cache."""
     if room_id <= 0 or amount <= 0 or not event_key:
@@ -171,12 +226,7 @@ def record_whale_revenue(
     category = _CATEGORY_FIELDS.get(revenue_type)
     if category is None:
         return False
-    keys = [
-        _key(_DEDUPE_PREFIX, month, room_id),
-        _key(_UID_PREFIX, month, room_id),
-        _key(WHALE_TOTALS_PREFIX, month, room_id),
-        _key(WHALE_STATE_PREFIX, month, room_id),
-    ]
+    keys = _keys(room_id, month)
     try:
         result = _client.eval(
             _RECORD_SCRIPT,
@@ -186,9 +236,10 @@ def record_whale_revenue(
             str(max(0, uid)),
             str(int(amount)),
             category,
-            str(max(1, REDIS_KEY_TTL_SECONDS)),
         )
     except redis.RedisError as exc:
+        if strict:
+            raise
         logger.error("[WhaleRedis] 记录收入失败 room_id=%s month=%s: %s", room_id, month, exc)
         return False
     return bool(int(result or 0))
@@ -205,24 +256,18 @@ def is_whale_event_recorded(room_id: int, month: str, event_key: str) -> bool | 
         return None
 
 
-def _int_map(values: Mapping[str | bytes, str | bytes]) -> dict[int, int]:
-    return {
-        int(uid): int(amount)
-        for uid, amount in values.items()
-        if int(amount) > 0
-    }
-
-
 def get_live_whale_metrics(room_id: int, month: str) -> WhaleMetrics | None:
-    """Read and calculate the Redis metrics for one room-month."""
+    """Fetch only the ranks needed for the published concentration ratios."""
     try:
-        totals = _client.hgetall(_key(WHALE_TOTALS_PREFIX, month, room_id))
-        if not totals:
+        keys = _keys(room_id, month)
+        result = _client.eval(_READ_SCRIPT, len(keys), *keys)
+        if not result:
             return None
-        payer_spend = _int_map(_client.hgetall(_key(_UID_PREFIX, month, room_id)))
-        total_revenue = int(totals.get("total_revenue", 0))
-        unattributed_revenue = int(totals.get("unattributed_revenue", 0))
-        return calculate_whale_metrics(payer_spend, total_revenue, unattributed_revenue)
+        total, unattributed, count, rank = result
+        amounts = [(int(uid), int(Decimal(score.decode() if isinstance(score, bytes) else score))) for uid, score in zip(rank[::2], rank[1::2], strict=True)]
+        if int(total) >= 2**53:
+            amounts.sort(key=lambda item: (-item[1], item[0]))
+        return _calculate_ranked(amounts, count, int(total), int(unattributed))
     except (redis.RedisError, TypeError, ValueError) as exc:
         logger.error("[WhaleRedis] 读取收入失败 room_id=%s month=%s: %s", room_id, month, exc)
         return None
@@ -235,31 +280,31 @@ def get_whale_state(room_id: int, month: str) -> str | None:
     except redis.RedisError as exc:
         logger.error("[WhaleRedis] 读取归档状态失败 room_id=%s month=%s: %s", room_id, month, exc)
         return None
-    return str(value) if value is not None else None
+    return value.decode() if isinstance(value, bytes) else value
 
 
-def begin_whale_archive(room_id: int, month: str) -> None:
-    """Mark a room-month as being snapshotted before MySQL upsert."""
+def begin_whale_archive(room_id: int, month: str) -> bool:
+    """Mark changed or unarchived detail as being snapshotted."""
     try:
-        state_key = _key(WHALE_STATE_PREFIX, month, room_id)
-        _client.hset(state_key, mapping={"status": "archiving"})
-        _client.expire(state_key, max(1, REDIS_KEY_TTL_SECONDS))
+        _, _, totals, state, _, receipts = _keys(room_id, month)
+        return bool(_client.eval(_BEGIN_SCRIPT, 3, state, receipts, totals))
     except redis.RedisError as exc:
         logger.error("[WhaleRedis] 标记归档中失败 room_id=%s month=%s: %s", room_id, month, exc)
+        return False
 
 
-def finish_whale_archive(room_id: int, month: str) -> bool:
-    """Mark a snapshot archived only when no event made it dirty meanwhile."""
+def finish_whale_archive(room_id: int, month: str, archived_at: int | None = None) -> bool:
+    """Schedule expiration only for the snapshot that still matches Redis."""
+    import time
+
     try:
-        result = _client.eval(
-            _FINALIZE_SCRIPT,
-            1,
-            _key(WHALE_STATE_PREFIX, month, room_id),
-        )
+        keys = _keys(room_id, month)
+        return bool(_client.eval(_FINALIZE_SCRIPT, len(keys), *keys,
+                                 (archived_at if archived_at is not None else int(time.time()))
+                                 + ARCHIVED_DETAIL_SECONDS))
     except redis.RedisError as exc:
         logger.error("[WhaleRedis] 标记归档完成失败 room_id=%s month=%s: %s", room_id, month, exc)
         return False
-    return bool(int(result or 0))
 
 
 def whale_ratio_value(value: Decimal | float | None) -> float | None:

@@ -10,7 +10,7 @@ import redis
 
 from . import config
 from .api_cache_payloads import PayloadBuilder
-from .api_cache_source import Snapshot, SnapshotReader
+from .api_cache_source import MONTHLY_TABLES, Snapshot, SnapshotReader
 from .api_cache_store import CacheStore, CacheUnavailable
 from .logging_setup import api_log_context
 from .repositories.tables import month_str, normalize_month_code
@@ -47,7 +47,8 @@ class ApiCache:
         self.last_hot = float("-inf")
         self.last_discovery = float("-inf")
         self.last_history_check = float("-inf")
-        self.monthly_rows: dict[str, list[dict]] | None = None
+        self.historical_base: dict[str, dict] = {}
+        self.room_info_revision = None
         self.metrics = {
             "refreshes": 0,
             "failures": 0,
@@ -82,30 +83,25 @@ class ApiCache:
             # Updating the old month's summary below is not a full historical read.
             # Refresh its closing rows and other payloads once, even without a dirty mark.
             self.history_due.setdefault(previous_month, 0)
-        monthly_rows: dict[str, list[dict]] = {}
-        for table in ("room_stats_monthly", "room_blind_box_monthly"):
-            for row in snapshot.base[table]:
-                monthly_rows.setdefault(row["month"], []).append(row)
-        if self.monthly_rows is not None:
-            for month in monthly_rows.keys() | self.monthly_rows.keys():
-                if month != snapshot.month and monthly_rows.get(
-                    month
-                ) != self.monthly_rows.get(month):
-                    self.store.mark_history_changed(month)
-        self.monthly_rows = monthly_rows
-        # Reuse historical daily aggregates; latest room names, attention, monthly
-        # totals and whale dirty state are refreshed without re-reading old SC tables.
-        for month, (aggregates, rooms) in self.builder.summary_inputs.items():
-            if month == snapshot.month:
-                continue
-            body = self.builder.summary_values(month, snapshot.base, aggregates, rooms)[
-                "/gift/by_month"
-            ]
-            if self.history_summaries.get(month) != body:
-                if not self.store.update_summary(month, body):
-                    self.history_due[month] = 0
+        for month in snapshot.changed_months:
+            if month in self.history_summaries:
+                self.history_due.setdefault(month, 0)
+        from .room_config import get_room_anchors, get_room_ids
+
+        room_revision = (snapshot.base["room_info"], get_room_anchors(), get_room_ids())
+        if self.room_info_revision is not None and room_revision != self.room_info_revision:
+            for month, monthly in self.historical_base.items():
+                if month == snapshot.month:
                     continue
-                self.history_summaries[month] = body
+                aggregates, rooms = self.builder.summary_inputs[month]
+                base = {"room_info": snapshot.base["room_info"], **monthly}
+                body = self.builder.summary_values(month, base, aggregates, rooms)["/gift/by_month"]
+                if body != self.history_summaries.get(month):
+                    if self.store.update_summary(month, body):
+                        self.history_summaries[month] = body
+                    else:
+                        self.history_due.setdefault(month, 0)
+        self.room_info_revision = room_revision
         self.hot_snapshot = snapshot
         self.refresh_years()
         self.last_hot = time.monotonic()
@@ -140,7 +136,12 @@ class ApiCache:
             if expected - self.builder.summary_inputs.keys():
                 self.store.expect_year(year)
                 continue
-            values = self.builder.year_values(year, snapshot.base)
+            base = {"room_info": snapshot.base["room_info"]}
+            for table in MONTHLY_TABLES:
+                base[table] = [row for row in snapshot.base[table] if row["month"] == snapshot.month]
+                base[table].extend(row for month in expected - {snapshot.month}
+                                   for row in self.historical_base.get(month, {}).get(table, []))
+            values = self.builder.year_values(year, base)
             if (
                 year == current[:4]
                 or self.year_bodies.get(year) != values
@@ -162,6 +163,8 @@ class ApiCache:
         revision = self.store.history_revision(month)
         snapshot = self.reader.history(month)
         values = self.builder.build(snapshot)
+        self.historical_base[month] = {table: [row for row in snapshot.base[table] if row["month"] == month]
+                                       for table in MONTHLY_TABLES}
         self.store.publish(month, values, snapshot.stamp)
         self.history_summaries[month] = values["/gift/by_month"]
         self.refresh_years({month[:4]})
@@ -175,7 +178,8 @@ class ApiCache:
         self.year_bodies.clear()
         self.hot_snapshot = None
         self.builder = PayloadBuilder()
-        self.monthly_rows = None
+        self.historical_base.clear()
+        self.room_info_revision = None
         _flush_history_notifications(self.store)
         wildcard_revision = self.store.history_revision("*")
         months = self.refresh_hot(discover=True)
@@ -220,7 +224,8 @@ class ApiCache:
             dirty = self.store.client.smembers(self.store.key("dirty-months"))
             if dirty:
                 # Redis names the changed months; discovery sees newly created archives.
-                self.refresh_hot(discover=True)
+                if time.monotonic() - self.last_discovery >= 1:
+                    self.refresh_hot(discover=True)
                 for value in dirty:
                     month = value.decode()
                     if month == "*":

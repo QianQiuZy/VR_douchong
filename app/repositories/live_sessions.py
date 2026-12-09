@@ -7,9 +7,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import load_only
 
 from .. import config, danmaku_metrics, rounded_concurrency, runtime_state
+from ..data_types import money
 from ..database import Session
-from ..redis_metrics import delete_session_keys
 from .history import notify_history_change
+from .metric_archive import remember
 from .tables import month_str
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,16 @@ def find_open_session(model, room_id: int, *, strict: bool = False) -> tuple[int
         session.close()
 
 
+def add_payment_values(session, model, session_id, amounts, payer_count=None) -> None:
+    values = {name: getattr(model, name) + amount for name, amount in amounts.items() if amount}
+    if payer_count is not None:
+        values["payer_count"] = case(
+            (model.payer_count < payer_count, payer_count), else_=model.payer_count,
+        )
+    if values:
+        session.execute(update(model).where(model.id == session_id).values(**values))
+
+
 def add_values_by_id(
     model,
     session_id: int,
@@ -146,13 +157,10 @@ def add_values_by_id(
         row = session.query(model).filter_by(id=session_id).first()
         if not row:
             return
-        row.gift += gift
-        row.guard += guard
-        row.super_chat += super_chat
-        if blind_box_count:
-            row.blind_box_count += int(blind_box_count)
-        if blind_box_profit:
-            row.blind_box_profit += int(blind_box_profit)
+        add_payment_values(session, model, row.id, {
+            "gift": money(gift), "guard": money(guard), "super_chat": money(super_chat),
+            "blind_box_count": int(blind_box_count), "blind_box_profit": int(blind_box_profit),
+        })
         changed_month = getattr(row, "month", None)
         session.commit()
         notify_history_change(changed_month)
@@ -182,13 +190,10 @@ def add_values_by_room_open(
         )
         if not row:
             return
-        row.gift += gift
-        row.guard += guard
-        row.super_chat += super_chat
-        if blind_box_count:
-            row.blind_box_count += int(blind_box_count)
-        if blind_box_profit:
-            row.blind_box_profit += int(blind_box_profit)
+        add_payment_values(session, model, row.id, {
+            "gift": money(gift), "guard": money(guard), "super_chat": money(super_chat),
+            "blind_box_count": int(blind_box_count), "blind_box_profit": int(blind_box_profit),
+        })
         changed_month = getattr(row, "month", None)
         session.commit()
         notify_history_change(changed_month)
@@ -213,12 +218,9 @@ def close_session_by_id(model, session_id: int | None, end_dt: datetime.datetime
             if row.room_id not in runtime_state.DANMAKU_RECOVERY_ROOMS and (not pending or session_id not in pending.sessions):
                 settlement = danmaku_metrics.settle(row, f"session:{session_id}", row.start_time)
             changed_month = getattr(row, "month", None)
-            room_id = row.room_id
+            if settlement and settlement.batch:
+                remember(session, "ranked", {f"session:{session_id}": row.danmaku_count})
             session.commit()
-            from ..metrics_runtime import pending_payment_rooms
-
-            if room_id not in pending_payment_rooms():
-                delete_session_keys(session_id)
             if settlement:
                 settlement.committed()
             notify_history_change(changed_month)

@@ -7,6 +7,7 @@ from . import danmaku_metrics as metrics, room_config, runtime_state
 from .database import Session
 from .models import LiveSession, RoomStatsMonthly
 from .repositories.history import notify_history_change
+from .repositories.metric_archive import remember
 from .repositories.tables import month_str
 
 
@@ -75,11 +76,17 @@ def archive_danmaku_metrics(month: str | None = None) -> None:
 def _settle(model, key, scope, start=None) -> None:
     with Session.begin() as session:
         row = session.get(model, key, with_for_update=True)
-        if row is None or row.room_id in runtime_state.DANMAKU_RECOVERY_ROOMS or row.danmaku_status in ("archived", "partial", "unavailable"):
+        if (row is None or row.room_id in runtime_state.DANMAKU_RECOVERY_ROOMS
+                or row.danmaku_status in ("archived", "partial", "unavailable")):
+            return
+        pending = runtime_state.DANMAKU_PENDING.get(row.room_id)
+        if pending and (key in pending.sessions or (isinstance(key, tuple) and key[1] in pending.monthly)):
             return
         result = metrics.settle(row, scope, start or row.start_time)
         if result is None:
             return
         month = row.month
+        if result.batch:
+            remember(session, "ranked", {scope: row.danmaku_count})
     result.committed()
     notify_history_change(month)

@@ -7,6 +7,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from conftest import mock_memory_usage
+
 from app import api_app, config, event_ingestion, room_config
 from app.api_cache_http import CacheMiddleware
 from app.api_cache_payloads import PayloadBuilder
@@ -20,11 +22,7 @@ from app.repositories.tables import month_str
 @pytest.fixture
 def cache(monkeypatch):
     client = fakeredis.FakeRedis()
-    monkeypatch.setattr(
-        client,
-        "memory_usage",
-        lambda key: sum(len(k) + len(v) for k, v in client.hgetall(key).items()),
-    )
+    mock_memory_usage(client, monkeypatch)
     store = CacheStore(client, prefix="test:entry")
     assert store.acquire()
     monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
@@ -172,7 +170,7 @@ def test_entry_cache_missing_stale_corrupt_and_disabled_fail_closed(cache, monke
     assert client.get("/gift/entry?uid=7").status_code == 503
     publish(store)
     generation = store.client.get(store.key(f"month:{month_str()}"))
-    store.client.hset(generation, "/gift/entry", b"corrupt")
+    store.client.hset(generation, "_empty:/gift/entry", b"corrupt")
     assert client.get("/gift/entry?uid=7").status_code == 503
     publish(store)
     store.client.hdel(
@@ -321,7 +319,7 @@ def test_well_checksummed_malformed_entry_payload_returns_503(cache):
             {table: [] for table in MONTH_TABLES},
         )
     )
-    values["/gift/entry"] = encode({"items": [{"uid": 7}]})
+    values["/gift/entry:uid:7"] = encode({"items": [{"uid": 7}]})
     store.publish(month_str(), values, store.clock())
     store.ready()
     assert client.get("/gift/entry?uid=7").status_code == 503

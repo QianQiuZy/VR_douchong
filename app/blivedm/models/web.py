@@ -424,6 +424,7 @@ class GiftMessage:
     is_blind_box: Optional[bool] = None
     """明确的盲盒标记；None 兼容未经过协议解析的旧调用方"""
     blind_cost_coin: Optional[int] = None
+    pack_occurrence: int = 0
     """盲盒总成本（瓜子），独立于礼物流水；None 表示成本未知"""
 
     @classmethod
@@ -567,6 +568,7 @@ class SendGiftV2Message:
         blind = proto.blind
         is_blind_box = bool(blind.original_gift_id or blind.original_gift_name)
         messages: list[GiftMessage] = []
+        occurrences: dict[tuple, int] = {}
         for gift in proto.gift:
             if gift.gift_id <= 0 or gift.num <= 0 or not gift.gift_name:
                 raise SendGiftV2DecodeError
@@ -582,6 +584,9 @@ class SendGiftV2Message:
                         'SEND_GIFT_V2 blind-box price missing; legacy cost fallback gift_id=%d',
                         gift.gift_id,
                     )
+            identity = (gift.tid or gift.rnd, gift.gift_id)
+            occurrence = occurrences.get(identity, 0)
+            occurrences[identity] = occurrence + 1
             messages.append(
                 GiftMessage(
                     gift_name=gift.gift_name,
@@ -606,6 +611,7 @@ class SendGiftV2Message:
                     medal_ruid=proto.medal.anchor_uid,
                     is_blind_box=is_blind_box,
                     blind_cost_coin=blind_cost_coin,
+                    pack_occurrence=occurrence,
                 )
             )
         return tuple(messages)
@@ -640,6 +646,8 @@ class CommonNoticeDanmakuMessage:
     content_segments: List[CommonNoticeDanmakuSegment] = dataclasses.field(default_factory=list)
     """分段文本"""
 
+    order_id: str = ''
+
     @classmethod
     def from_command(cls, data: dict):
         segments = [
@@ -649,6 +657,7 @@ class CommonNoticeDanmakuMessage:
         return cls(
             terminals=data.get('terminals', []),
             content_segments=segments,
+            order_id=data.get('order_id', ''),
         )
 
     @property
@@ -725,6 +734,9 @@ class UserToastV2Message:
     toast_msg: str = ''
     """提示信息（"<%XXX%> 在主播XXX的直播间开通了舰长，今天是TA陪伴主播的第XXX天"）"""
 
+    payflow_id: str = ''
+    lot_id: int = 0
+
     @classmethod
     def from_command(cls, data: dict):
         sender_info = data['sender_uinfo']
@@ -744,6 +756,8 @@ class UserToastV2Message:
             end_time=guard_info['end_time'],
             source=option['source'],
             toast_msg=data['toast_msg'],
+            payflow_id=pay_info.get('payflow_id') or data.get('payflow_id', ''),
+            lot_id=option.get('lot_id') or data.get('lot_id', 0),
         )
 
 

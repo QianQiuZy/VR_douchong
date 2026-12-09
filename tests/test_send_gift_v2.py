@@ -4,7 +4,7 @@ from typing import override
 
 import pytest
 
-from app import event_ingestion, runtime_state
+from app import event_ingestion, metrics_runtime, runtime_state
 from app.blivedm.clients.ws_base import WebSocketClientBase
 from app.blivedm.handlers import BaseHandler
 from app.blivedm.models.web import (
@@ -17,7 +17,6 @@ from app.blivedm.models.web import (
     SendGiftV2Command,
     SendGiftV2Message,
 )
-from app.models import LiveSession, RoomBlindBoxMonthly, RoomLiveStats, RoomStatsMonthly
 
 
 def _field10(*gifts: GiftData) -> str:
@@ -134,90 +133,21 @@ def test_send_gift_v2_handler_persists_every_blind_box_record(monkeypatch: pytes
         "cmd": "SEND_GIFT_V2",
         "data": {"pb": base64.b64encode(proto.dumps()).decode("ascii")},
     }
-    monthly_gifts: list[float] = []
-    session_gifts: list[float] = []
-    blind_box_writes: list[tuple[int, int]] = []
-    payment_writes: list[tuple[str, float | int, float | int]] = []
-
-    def current_month() -> str:
-        return "202609"
-
-    def calculate_profit(total_price: int, total_coin: int) -> int:
-        return total_price - total_coin
-
-    def ignore_cookie_alert(_message: str) -> None:
-        return None
-
-    def record_monthly(
-        _room_id: int | None,
-        _month: str,
-        **metrics: float,
-    ) -> None:
-        monthly_gifts.append(metrics["gift"])
-
-    def record_session(
-        _session_id: int,
-        **metrics: float,
-    ) -> None:
-        if "gift" in metrics:
-            session_gifts.append(metrics["gift"])
-
-    def record_blind_box(
-        _room_id: int | None,
-        _month: str,
-        **metrics: int,
-    ) -> None:
-        blind_box_writes.append((metrics["count"], metrics["profit"]))
-
-    def ignore_live_metrics(
-        _room_id: int | None,
-        _date: datetime.date,
-        **_metrics: float | None,
-    ) -> None:
-        return None
-
-    def ignore_registration(
-        *_args: int | str | datetime.date | None,
-        **_kwargs: bool,
-    ) -> None:
-        return None
-
-    def record_runtime_payment(
-        _session_id: int,
-        _event_time: datetime.datetime,
-        **metrics: float | bool,
-    ) -> None:
-        if "gift" in metrics:
-            payment_writes.append(("gift", metrics["gift"], 0))
-        if "blind_box_count" in metrics or "blind_box_profit" in metrics:
-            payment_writes.append(
-                ("blind", metrics["blind_box_count"], metrics["blind_box_profit"])
-            )
-
-    monkeypatch.setattr(
-        event_ingestion,
-        "_dependencies",
-        event_ingestion.EventDependencies(current_month, calculate_profit, ignore_cookie_alert),
-    )
+    events = []
+    monkeypatch.setattr(event_ingestion, "persist_payment", events.append)
+    monkeypatch.setattr(event_ingestion, "_dependencies", event_ingestion.EventDependencies(
+        lambda: "202609", lambda price, cost: price - cost, lambda _msg: None,
+    ))
     monkeypatch.setitem(runtime_state.CURRENT_SESSIONS, 31368705, 44)
-    monkeypatch.setattr(RoomStatsMonthly, "add_amounts", record_monthly)
-    monkeypatch.setattr(LiveSession, "add_values_by_id", record_session)
-    monkeypatch.setattr(RoomBlindBoxMonthly, "add_amounts", record_blind_box)
-    monkeypatch.setattr(RoomLiveStats, "add_metrics", ignore_live_metrics)
-    monkeypatch.setattr(event_ingestion, "register_payer", ignore_registration)
-    monkeypatch.setattr(event_ingestion, "record_payment", record_runtime_payment)
+    monkeypatch.setattr(metrics_runtime, "_buckets", {})
+    metrics_runtime.start_session(44, 31368705, datetime.datetime(2026, 1, 1))
 
     client = object.__new__(WebSocketClientBase)
     client.__dict__["_room_id"] = 31368705
     handler: BaseHandler = event_ingestion.MyHandler()
     BaseHandler.handle(handler, client, command)
 
-    assert monthly_gifts == [0.2, 0.6]
-    assert session_gifts == [0.2, 0.6]
-    assert blind_box_writes == [(2, 100), (3, 400)]
-    assert payment_writes == [
-        ("gift", 0.2, 0),
-        ("blind", 2, 100),
-        ("gift", 0.6, 0),
-        ("blind", 3, 400),
+    assert [(event.coins, event.blind_count, event.blind_profit) for event in events] == [
+        (200, 2, 100), (600, 3, 400),
     ]
+    assert [event.target.session_id for event in events] == [44, 44]

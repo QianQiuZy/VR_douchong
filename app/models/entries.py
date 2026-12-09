@@ -3,15 +3,14 @@
 from sqlalchemy import BigInteger, Column, DateTime, Index, PrimaryKeyConstraint
 from sqlalchemy.dialects.mysql import BIGINT, DATETIME
 
+from ..data_types import ROOM_ID
 from ..database import Base
 
 
 class RoomEntryLog(Base):
     __tablename__ = "room_entry_log"
 
-    room_id = Column(
-        BigInteger().with_variant(BIGINT(unsigned=True), "mysql"), nullable=False
-    )
+    room_id = Column(ROOM_ID, nullable=False)
     uid = Column(
         BigInteger().with_variant(BIGINT(unsigned=True), "mysql"), nullable=False
     )

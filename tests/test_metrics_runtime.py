@@ -25,28 +25,6 @@ class _DanmakuCountView(Protocol):
     normal: int
 
 
-class _FakeRedis:
-    def __init__(self) -> None:
-        self.sets: dict[str, set[str]] = {}
-        self.expirations: dict[str, int] = {}
-
-    def sadd(self, key: str, member: str) -> int:
-        values = self.sets.setdefault(key, set())
-        before = len(values)
-        values.add(member)
-        return int(len(values) != before)
-
-    def expire(self, key: str, seconds: int) -> bool:
-        self.expirations[key] = seconds
-        return True
-
-    def scard(self, key: str) -> int:
-        return len(self.sets.get(key, set()))
-
-    def delete(self, key: str) -> int:
-        return int(self.sets.pop(key, None) is not None)
-
-
 @pytest.fixture(autouse=True)
 def clear_runtime_buckets():
     with metrics_runtime._lock:
@@ -58,21 +36,23 @@ def clear_runtime_buckets():
     runtime_state.DANMAKU_PENDING.clear()
 
 
-def test_redis_registration_keeps_room_and_site_scopes(monkeypatch):
-    client = _FakeRedis()
-    monkeypatch.setattr(redis_metrics, "_client", client)
-    event_date = datetime.date(2026, 8, 30)
+def test_redis_registration_keeps_room_and_site_scopes():
+    client = redis_metrics._client
+    event_date = datetime.datetime.now(runtime_state.SHANGHAI).date()
+    month = event_date.strftime("%Y%m")
 
-    first = redis_metrics.register_payer(301, 44, 0, 1001, event_date, "202608", steel_coin=True)
-    second = redis_metrics.register_payer(302, 45, 0, 1001, event_date, "202608", steel_coin=True)
+    first = redis_metrics.register_payer(301, 44, 0, 1001, event_date, month, steel_coin=True)
+    second = redis_metrics.register_payer(302, 45, 0, 1001, event_date, month, steel_coin=True)
 
     assert first.session is not None and first.session.added is True and first.session.size == 1
     assert first.daily.added is True and first.daily.size == 1
     assert first.monthly.added is True and first.monthly.size == 1
     assert first.steel_coin is not None and first.steel_coin.added is True
     assert second.daily.added is True and second.monthly.added is True
-    assert second.steel_coin is not None and second.steel_coin.added is False
-    assert client.expirations["vr:payer:day:20260830:301"] == redis_metrics.REDIS_KEY_TTL_SECONDS
+    assert second.steel_coin is not None and second.steel_coin.added is True
+    again = redis_metrics.register_payer(301, 44, 0, 1001, event_date, month, steel_coin=True)
+    assert not again.steel_coin.added and again.steel_coin.size == 1
+    assert client.ttl(f"vr:payer:day:{event_date:%Y%m%d}:301") == -1
 
 
 def test_runtime_flushes_relative_buckets_and_keeps_launch_month(monkeypatch):

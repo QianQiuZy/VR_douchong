@@ -5,6 +5,7 @@ import logging
 import struct
 import zlib
 from typing import *
+from concurrent.futures import ThreadPoolExecutor
 
 import aiohttp
 import brotli
@@ -12,6 +13,7 @@ import brotli
 from .. import handlers, utils
 
 logger = logging.getLogger('blivedm')
+_decompression = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ws-decode')
 
 HEADER_STRUCT = struct.Struct('>I2H2I')
 
@@ -439,18 +441,23 @@ class WebSocketClientBase:
             # 业务消息
             if header.ver == ProtoVer.BROTLI:
                 # 压缩过的先解压，为了避免阻塞网络线程，放在其他线程执行
-                body = await asyncio.get_running_loop().run_in_executor(None, brotli.decompress, body)
+                body = await asyncio.get_running_loop().run_in_executor(_decompression, brotli.decompress, body)
                 await self._parse_ws_message(body)
             elif header.ver == ProtoVer.DEFLATE:
                 # web端已经不用zlib压缩了，但是开放平台会用
-                body = await asyncio.get_running_loop().run_in_executor(None, zlib.decompress, body)
+                body = await asyncio.get_running_loop().run_in_executor(_decompression, zlib.decompress, body)
                 await self._parse_ws_message(body)
             elif header.ver == ProtoVer.NORMAL:
                 # 没压缩过的直接反序列化，因为有万恶的GIL，这里不能并行避免阻塞
                 if len(body) != 0:
                     try:
                         body = json.loads(body.decode('utf-8'))
-                        self._handle_command(body)
+                        handler = self._handler
+                        handle_async = getattr(handler, 'handle_async', None)
+                        if handle_async is None:
+                            self._handle_command(body)
+                        else:
+                            await handle_async(self, body)
                     except Exception:
                         logger.error('room=%d, body=%s', self.room_id, body)
                         raise

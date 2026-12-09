@@ -12,6 +12,7 @@ import redis
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from .data_types import valid_room_id
 from . import config
 from .api_cache_store import ApiSqlScope, CacheUnavailable, api_sql_scope
 from .repositories.tables import month_str, normalize_month_code
@@ -92,7 +93,7 @@ def parameters(request: Request) -> tuple[str, int | None] | JSONResponse:
             rid = int(raw or "0")
         except ValueError:
             return JSONResponse({"error": "room_id 参数无效"}, status_code=400)
-        if rid <= 0:
+        if not valid_room_id(rid):
             message = (
                 "room_id 必须为正整数"
                 if path == "/gift/sc"

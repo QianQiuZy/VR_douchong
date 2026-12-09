@@ -132,14 +132,14 @@ def test_monthly_archive_jobs_do_not_overlap(monkeypatch) -> None:
     active = 0
     maximum_active = 0
 
-    async def fake_to_thread(_job, _month, **_kwargs):
+    async def fake_to_thread(_job, *_args, **_kwargs):
         nonlocal active, maximum_active
         active += 1
         maximum_active = max(maximum_active, active)
         await asyncio.sleep(0)
         active -= 1
 
-    monkeypatch.setattr(bootstrap.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(bootstrap, "_archive_io", fake_to_thread)
 
     # Given: thread dispatch yields so overlapping archive jobs are observable.
     # When: one monthly archive operation is scheduled.
@@ -157,13 +157,15 @@ def test_monthly_archive_failure_does_not_skip_following_jobs(monkeypatch) -> No
         calls.append("archive_super_chat_log")
         raise RuntimeError("synthetic archive failure")
 
-    async def fake_to_thread(job, _month, **_kwargs):
+    async def fake_to_thread(job, *_args, **_kwargs):
         calls.append(job.__name__)
+        if job is bootstrap.archive_service.closed_session_ids:
+            return (1,)
         if job is fail:
             raise RuntimeError("synthetic archive failure")
 
     monkeypatch.setattr(bootstrap.archive_service, "archive_super_chat_log", fail)
-    monkeypatch.setattr(bootstrap.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(bootstrap, "_archive_io", fake_to_thread)
     monkeypatch.setattr(bootstrap, "log_pool_status", lambda _label: None)
 
     # Given: the first serialized archive job fails in its worker thread.
@@ -178,7 +180,9 @@ def test_monthly_archive_failure_does_not_skip_following_jobs(monkeypatch) -> No
         "archive_room_entry_log",
         "archive_whale_month",
         "archive_danmaku_metrics",
+        "<lambda>",
         "archive_live_session",
+        "refresh_retention",
     ]
 
 

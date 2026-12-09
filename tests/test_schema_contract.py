@@ -12,7 +12,6 @@ from sqlalchemy import (
     BigInteger,
     Date,
     DateTime,
-    Float,
     Integer,
     Numeric,
     String,
@@ -108,6 +107,9 @@ class TestSchemaTablesAndColumns:
             "danmaku_replay_cursor",
             "live_session",
             "live_session_15m_stats",
+            "metric_archive_receipt",
+            "payment_identity",
+            "payment_receipt",
             "room_blind_box_monthly",
             "room_entry_log",
             "room_info",
@@ -121,7 +123,7 @@ class TestSchemaTablesAndColumns:
         assert [_column_snapshot(c) for c in table.columns] == [
             {
                 "name": "room_id",
-                "type": Integer.__name__,
+                "type": BigInteger.__name__,
                 "length": None,
                 "nullable": False,
                 "primary_key": True,
@@ -163,7 +165,7 @@ class TestSchemaTablesAndColumns:
             "guard_3",
             "fans_count",
         }
-        assert columns["room_id"]["type"] == Integer.__name__
+        assert columns["room_id"]["type"] == BigInteger.__name__
         assert columns["date"]["type"] == Date.__name__
         assert columns["attention"]["type"] == Integer.__name__
         assert columns["attention"]["default"] is None
@@ -216,7 +218,7 @@ class TestSchemaTablesAndColumns:
         assert columns["month"]["type"] == String.__name__
         assert columns["month"]["length"] == 6
         for metric in ("gift", "guard", "super_chat"):
-            assert columns[metric]["type"] == Float.__name__
+            assert columns[metric]["type"] == Numeric.__name__
             assert columns[metric]["default"] == 0.0
         assert columns["payer_count"]["type"] == Integer.__name__
         assert columns["payer_count"]["default"] == 0
@@ -291,7 +293,7 @@ class TestSchemaTablesAndColumns:
         }
         assert columns["duration"]["type"] == Integer.__name__
         assert columns["duration"]["default"] == 0
-        for metric, scale in (("gift", 1), ("guard", 0), ("super_chat", 0)):
+        for metric, scale in (("gift", 3), ("guard", 3), ("super_chat", 3)):
             assert columns[metric]["type"] == Numeric.__name__
             assert (table.c[metric].type.precision, table.c[metric].type.scale) == (20, scale)
             assert columns[metric]["default"] == 0
@@ -420,7 +422,7 @@ class TestSchemaTablesAndColumns:
         }
         assert {c.name for c in table.primary_key.columns} == {"session_id", "bucket_index"}
         for name in ("gift", "guard", "super_chat"):
-            assert columns[name]["type"] == Float.__name__
+            assert columns[name]["type"] == Numeric.__name__
             assert columns[name]["default"] == 0.0
         for name in (
             "blind_box_count",
@@ -462,7 +464,7 @@ class TestSchemaTablesAndColumns:
         assert columns["uid"]["type"] == BigInteger.__name__
         assert columns["message"]["type"] == String.__name__
         assert columns["message"]["length"] == 500
-        assert columns["price"]["type"] == Float.__name__
+        assert columns["price"]["type"] == Numeric.__name__
         index_specs = {(idx.name, tuple(c.name for c in idx.columns)) for idx in table.indexes}
         assert index_specs == {
             ("idx_scl_room_time", ("room_id", "send_time")),

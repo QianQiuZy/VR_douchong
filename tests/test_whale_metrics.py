@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -9,38 +8,6 @@ from sqlalchemy.orm import Session
 from app import api_app, event_ingestion, runtime_state, whale_metrics
 from app.models import RoomLiveStats
 from app.whale_metrics import WhaleMetrics, _redis_db1_url
-
-
-class _FakeWhaleRedis:
-    def __init__(self) -> None:
-        self.sets: dict[str, set[str]] = defaultdict(set)
-        self.hashes: dict[str, dict[str, int]] = defaultdict(dict)
-
-    def eval(self, _script: str, key_count: int, *args: str) -> int:
-        dedupe_key, uid_key, totals_key, *_state_key = args[:key_count]
-        event_key, uid, amount, category, _ttl = args[key_count:]
-        if event_key in self.sets[dedupe_key]:
-            return 0
-        self.sets[dedupe_key].add(event_key)
-        amount_int = int(amount)
-        if uid != "0":
-            self.hashes[uid_key][uid] = self.hashes[uid_key].get(uid, 0) + amount_int
-            self.hashes[totals_key]["attributed_revenue"] = (
-                self.hashes[totals_key].get("attributed_revenue", 0) + amount_int
-            )
-        else:
-            self.hashes[totals_key]["unattributed_revenue"] = (
-                self.hashes[totals_key].get("unattributed_revenue", 0) + amount_int
-            )
-        self.hashes[totals_key]["total_revenue"] = (
-            self.hashes[totals_key].get("total_revenue", 0) + amount_int
-        )
-        self.hashes[totals_key][category] = self.hashes[totals_key].get(category, 0) + amount_int
-        self.hashes[totals_key]["event_count"] = self.hashes[totals_key].get("event_count", 0) + 1
-        return 1
-
-    def hgetall(self, key: str) -> dict[str, str]:
-        return {name: str(value) for name, value in self.hashes.get(key, {}).items()}
 
 
 def _room_ids_for_current_whale_report(
@@ -143,10 +110,8 @@ def test_calculate_whale_metrics_returns_null_ratios_for_zero_revenue() -> None:
     assert metrics.top1pct_ratio is None
 
 
-def test_redis_month_cache_deduplicates_events_and_keeps_unknown_revenue(monkeypatch) -> None:
+def test_redis_month_cache_deduplicates_events_and_keeps_unknown_revenue() -> None:
     # Given: an isolated Redis DB1-compatible fake and two event identities.
-    client = _FakeWhaleRedis()
-    monkeypatch.setattr(whale_metrics, "_client", client)
 
     # When: the same known-UID event is recorded twice alongside an unknown one.
     assert whale_metrics.record_whale_revenue(301, "202609", 7, 1000, "gift:1", "gift") is True
@@ -237,14 +202,10 @@ def test_historical_route_helper_prefers_archived_mysql_values(monkeypatch) -> N
 
 def test_gift_records_blind_box_actual_price_once(monkeypatch) -> None:
     # Given: a blind-box gift whose actual price differs from its nominal coin value.
-    captured: list[tuple[object, ...]] = []
+    captured = []
     client = SimpleNamespace(room_id=301)
     runtime_state.CURRENT_SESSIONS.pop(301, None)
-    monkeypatch.setattr(event_ingestion, "record_whale_revenue", lambda *args: captured.append(args))
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_room_open", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion, "register_payer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(event_ingestion, "persist_payment", captured.append)
 
     # When: the gift event is consumed.
     event_ingestion.MyHandler().__getattribute__("_on_gift")(
@@ -263,7 +224,10 @@ def test_gift_records_blind_box_actual_price_once(monkeypatch) -> None:
     )
 
     # Then: the UID receives the actual paid price and no separate blind-box amount.
-    assert captured == [(301, "202311", 9, 2000, "gift:transaction-1", "gift")]
+    event, = captured
+    assert (event.room_id, event.event_time.strftime("%Y%m"), event.uid, event.coins, event.identities, event.category) == (
+        301, "202311", 9, 2000, ("gift:transaction-1:0:0",), "gift",
+    )
 
 
 class _RouteSession:

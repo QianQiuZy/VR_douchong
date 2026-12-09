@@ -47,9 +47,9 @@ def test_v2_normal_batch_does_not_trigger_blind_box_accounting(monkeypatch):
     proto = SendGiftV2(gift=[GiftData(gift_id=1, gift_name="batch", num=10, price=100, total_coin=100, coin_type="gold")])
     handler = event_ingestion.MyHandler()
     values = []
-    blind_calls = []
-    monkeypatch.setattr(handler, "_record_gift", lambda *args, **kwargs: values.append(args[3]))
-    monkeypatch.setattr(handler, "_record_blind_box", lambda *args, **kwargs: blind_calls.append(args))
+    monkeypatch.setattr(handler, "_record_gift", lambda *args, **kwargs: values.append(
+        (args[3], kwargs["blind_count"], kwargs["blind_profit"])
+    ))
     client = WebSocketClientBase.__new__(WebSocketClientBase)
     client._room_id = 1
 
@@ -57,8 +57,7 @@ def test_v2_normal_batch_does_not_trigger_blind_box_accounting(monkeypatch):
     handler.handle(client, {"cmd": "SEND_GIFT_V2", "data": {"pb": base64.b64encode(proto.dumps()).decode("ascii")}})
 
     # Then: the corrected total is recorded once without a false blind-box side effect.
-    assert values == [1000]
-    assert blind_calls == []
+    assert values == [(1000, 0, 0)]
 
 
 @pytest.mark.parametrize("blind", [None, {"gift_tip_price": 70}])
@@ -80,10 +79,9 @@ def test_legacy_send_gift_preserves_existing_amount_semantics(blind, monkeypatch
     assert message.is_blind_box is bool(blind)
     assert message.blind_cost_coin == (700 if blind else None)
     handler = event_ingestion.MyHandler()
-    blind_calls = []
-    monkeypatch.setattr(handler, "_record_gift", lambda *args, **kwargs: None)
-    monkeypatch.setattr(handler, "_record_blind_box", lambda *args: blind_calls.append(args))
+    records = []
+    monkeypatch.setattr(handler, "_record_gift", lambda *args, **kwargs: records.append(
+        (args[3], kwargs["blind_count"], kwargs["blind_profit"])
+    ))
     handler._on_gift(type("Client", (), {"room_id": 1})(), message)
-    assert len(blind_calls) == int(bool(blind))
-    if blind:
-        assert blind_calls[0][1:4] == (10, 700, 700)
+    assert records == [(700, 10 if blind else 0, 0)]

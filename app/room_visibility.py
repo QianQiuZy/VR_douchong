@@ -7,10 +7,11 @@ import json
 
 import anyio
 import redis
+from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import config
-from .api_cache_http import GET_PATHS
+from .api_cache_http import GET_PATHS, parameters
 from .api_cache_store import CacheUnavailable, FaultLog, db2_url
 
 
@@ -120,6 +121,32 @@ class RoomVisibilityMiddleware:
             return await unavailable(exc)(scope, receive, send)
         if not hidden:
             return await self.app(scope, receive, send)
+
+        if config.API_CACHE_ENABLED and path not in {"/gift", "/gift/by_month"}:
+            request = Request(scope)
+            if path == "/gift/entry":
+                from .api_app import _entry_parameters
+
+                selection = _entry_parameters(request)
+                room_id = selection.identity if not isinstance(selection, JSONResponse) and selection.mode == "room" else None
+            else:
+                selection = parameters(request)
+                room_id = None if isinstance(selection, JSONResponse) else selection[1]
+            if room_id is not None:
+                if room_id in hidden:
+                    async def hide_result(message):
+                        # Preserve admission and cache failure status. A hidden
+                        # successful response never sends its cached body.
+                        nonlocal hidden_success
+                        if message["type"] == "http.response.start" and message["status"] == 200:
+                            hidden_success = True
+                            await _not_found()(scope, receive, send)
+                        elif not hidden_success:
+                            await send(message)
+
+                    hidden_success = False
+                    return await self.app(scope, receive, hide_result)
+                return await self.app(scope, receive, send)
 
         start = None
         chunks = []

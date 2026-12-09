@@ -1,10 +1,11 @@
 import base64
+import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from app import event_ingestion, runtime_state
+from app import event_ingestion, metrics_runtime, runtime_state
 from app.blivedm.models.web import GiftData, SendGiftV2
 
 
@@ -13,18 +14,8 @@ def test_gift_and_common_notice_convert_coins_to_rmb(monkeypatch):
     calls = []
     client = SimpleNamespace(room_id=100)
     monkeypatch.setattr(event_ingestion.runtime_state, "CURRENT_SESSIONS", {100: 9})
-    monkeypatch.setattr(
-        event_ingestion.RoomStatsMonthly,
-        "add_amounts",
-        lambda room_id, month, **values: calls.append(("monthly", room_id, values)),
-    )
-    monkeypatch.setattr(
-        event_ingestion.LiveSession,
-        "add_values_by_id",
-        lambda session_id, **values: calls.append(("session", session_id, values)),
-    )
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion, "register_payer", lambda *args, **kwargs: None)
+    metrics_runtime.start_session(9, 100, datetime.datetime(2026, 1, 1))
+    monkeypatch.setattr(event_ingestion, "persist_payment", calls.append)
 
     # When: the handler replays a normal gift then a mapped common-notice gift.
     handler = event_ingestion.MyHandler()
@@ -49,11 +40,8 @@ def test_gift_and_common_notice_convert_coins_to_rmb(monkeypatch):
     )
 
     # Then: both paths retain their original RMB conversion and repository field names.
-    assert calls == [
-        ("monthly", 100, {"gift": 2.0}),
-        ("session", 9, {"gift": 2.0}),
-        ("monthly", 100, {"gift": 10.0}),
-        ("session", 9, {"gift": 10.0}),
+    assert [(event.room_id, event.coins, event.target.session_id) for event in calls] == [
+        (100, 2000, 9), (100, 10000, 9),
     ]
 
 
@@ -71,12 +59,7 @@ def test_nonpaid_gifts_do_not_enter_payment_accounting(
     if buffered:
         runtime_state.await_live_segment(room_id)
     effects = Mock()
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", effects.monthly)
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", effects.daily)
-    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_id", effects.session)
-    monkeypatch.setattr(event_ingestion, "record_payment", effects.bucket)
-    monkeypatch.setattr(event_ingestion, "record_whale_revenue", effects.whale)
-    monkeypatch.setattr(event_ingestion, "register_payer", effects.payer)
+    monkeypatch.setattr(event_ingestion, "persist_payment", effects)
     if command == "SEND_GIFT":
         data = {
             "giftName": gift_name, "num": 2, "uname": "viewer", "uid": 1,

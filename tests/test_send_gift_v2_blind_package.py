@@ -4,14 +4,15 @@ The recorder emits two XML gift rows with the same raw. The fixture contains
 that raw once: two awards, five boxes, 35 RMB gift value, 45 RMB cost, -10 profit.
 """
 
+import datetime
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call
 
 import pytest
 
 from app import event_ingestion as ingestion
+from app import metrics_runtime
 from app.blivedm.models.web import SendGiftV2Message
 
 
@@ -45,50 +46,19 @@ def test_real_blind_package_persists_positive_and_negative_profit(
 ):
     room_id = 1820703922
     monkeypatch.setattr(ingestion.runtime_state, "CURRENT_SESSIONS", {room_id: session_id})
-    monkeypatch.setattr(ingestion.MyHandler, "_resolve_session", lambda *args: session_id)
-    monthly = Mock()
-    blind_monthly = Mock()
-    session = Mock()
-    daily = Mock()
-    bucket = Mock()
-    whale = Mock()
-    monkeypatch.setattr(ingestion.RoomStatsMonthly, "add_amounts", monthly)
-    monkeypatch.setattr(ingestion.RoomBlindBoxMonthly, "add_amounts", blind_monthly)
-    session_method = "add_values_by_id" if session_id else "add_values_by_room_open"
-    monkeypatch.setattr(ingestion.LiveSession, session_method, session)
-    monkeypatch.setattr(ingestion.RoomLiveStats, "add_metrics", daily)
-    monkeypatch.setattr(ingestion, "record_payment", bucket)
-    monkeypatch.setattr(ingestion, "record_whale_revenue", whale)
-    monkeypatch.setattr(ingestion, "register_payer", Mock(return_value=None))
+    events = []
+    monkeypatch.setattr(ingestion, "persist_payment", events.append)
+    if session_id:
+        monkeypatch.setattr(metrics_runtime, "_buckets", {})
+        metrics_runtime.start_session(session_id, room_id, datetime.datetime(2026, 10, 1))
 
     ingestion.MyHandler().handle(
         SimpleNamespace(room_id=room_id), {"cmd": "SEND_GIFT_V2", "data": blind_package_raw},
     )
 
-    assert monthly.call_args_list == [
-        call(room_id, "202610", gift=value) for value in (20.0, 15.0)
+    assert len(events) == 2
+    assert [(e.room_id, e.event_time.strftime("%Y%m"), e.coins, e.blind_count, e.blind_profit) for e in events] == [
+        (room_id, "202610", 20000, 2, 20), (room_id, "202610", 15000, 3, -120),
     ]
-    assert blind_monthly.call_args_list == [
-        call(room_id, "202610", count=2, profit=20),
-        call(room_id, "202610", count=3, profit=-120),
-    ]
-    session_key = session_id or room_id
-    assert session.call_args_list == [
-        item for value, count, profit in ((20.0, 2, 20), (15.0, 3, -120))
-        for item in (
-            call(session_key, gift=value),
-            call(session_key, blind_box_count=count, blind_box_profit=profit),
-        )
-    ]
-    assert daily.call_count == whale.call_count == 2
-    assert sum(c.kwargs["gift"] for c in daily.call_args_list) == 35.0
-    assert sum(c.args[3] for c in whale.call_args_list) == 35000
-    assert len({c.args[4] for c in whale.call_args_list}) == 2
-    if session_id:
-        assert bucket.call_count == 4
-        assert sum(c.kwargs.get("gift", 0) for c in bucket.call_args_list) == 35.0
-        assert sum(c.kwargs.get("blind_box_count", 0) for c in bucket.call_args_list) == 5
-        assert [c.kwargs["blind_box_profit"] for c in bucket.call_args_list
-                if "blind_box_profit" in c.kwargs] == [20, -120]
-    else:
-        bucket.assert_not_called()
+    assert len({event.identities for event in events}) == 2
+    assert [event.target.session_id if event.target else None for event in events] == [session_id, session_id]

@@ -22,6 +22,20 @@ from .models import LiveSession, LiveSession15mStats, RoomStatsMonthly
 
 logger = logging.getLogger(__name__)
 _worker: threading.Thread | None = None
+_captures: dict[int, asyncio.Task] = {}
+_async_capture = False
+
+
+def connect_journal(path: Path) -> sqlite3.Connection:
+    """Use one WAL sidecar for recovery producers and replay readers."""
+    connection = sqlite3.connect(path, timeout=5)
+    try:
+        if connection.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+        return connection
+    except sqlite3.Error:
+        connection.close()
+        raise
 
 
 def journal_path() -> Path:
@@ -31,16 +45,17 @@ def journal_path() -> Path:
 def refresh_rooms() -> None:
     path = journal_path()
     if path.exists():
-        with closing(sqlite3.connect(path)) as db:
+        with closing(connect_journal(path)) as db:
             initialized = db.execute("SELECT 1 FROM sqlite_master WHERE name='batch'").fetchone()
-            rooms = {row[0] for row in db.execute("SELECT DISTINCT room FROM batch")} if initialized else set()
+            rooms = {int(str(row[0]).removeprefix("u")) for row in db.execute("SELECT DISTINCT room FROM batch")} if initialized else set()
     else:
         rooms = set()
+    rooms.update(_captures)
     runtime_state.DANMAKU_RECOVERY_ROOMS.difference_update(runtime_state.DANMAKU_RECOVERY_ROOMS - rooms)
     runtime_state.DANMAKU_RECOVERY_ROOMS.update(rooms)
 
 
-def _rows(room, pending):
+def _rows(room, pending, merge_write=False):
     for items in (pending.monthly, pending.sessions, pending.buckets):
         for key, counts in items.items():
             if isinstance(key, DanmakuBucketTarget):
@@ -56,31 +71,75 @@ def _rows(room, pending):
                        for store in (pending.retry, pending.senders) if (batch := store.get(key))]
             audience = pending.results.get(key, counts.audience)
             data = dict(kind=kind, target=target, start=start.isoformat(), counts=asdict(counts),
-                        audience=asdict(audience) if audience else None, batches=batches)
+                        audience=asdict(audience) if audience else None, batches=batches, merge_write=merge_write)
             yield room, uuid4().hex, json.dumps(data, separators=(",", ":"))
 
 
-def capture(rooms) -> None:
-    """Commit before releasing RAM. A later shutdown appends behind earlier rows."""
-    rooms = [r for r in rooms if r in runtime_state.DANMAKU_PENDING]
-    if not rooms:
-        return
+def _store_batches(batches, merge_write=False) -> None:
     path = journal_path()
-    if not path.exists():
-        path.touch(mode=0o600, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
+    path.touch(mode=0o600, exist_ok=True)
+    with closing(connect_journal(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS journal (id TEXT NOT NULL)")
         db.execute("INSERT INTO journal SELECT ? WHERE NOT EXISTS (SELECT 1 FROM journal)", (uuid4().hex,))
         db.execute("CREATE TABLE IF NOT EXISTS batch (seq INTEGER PRIMARY KEY, room INTEGER NOT NULL, "
                    "token TEXT NOT NULL, data TEXT NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS batch_room_seq ON batch(room, seq)")
-        for room in rooms:
-            db.executemany("INSERT INTO batch(room,token,data) VALUES(?,?,?)",
-                           _rows(room, runtime_state.DANMAKU_PENDING[room]))
-    runtime_state.DANMAKU_RECOVERY_ROOMS.update(rooms)
-    for room in rooms:
+        for room, pending in batches.items():
+            db.executemany("INSERT INTO batch(room,token,data) VALUES(?,?,?)", _rows(room if room < 2**63 else f"u{room}", pending, merge_write))
+
+
+def capture(rooms) -> None:
+    """Commit before releasing RAM. A later shutdown appends behind earlier rows."""
+    batches = {room: runtime_state.DANMAKU_PENDING[room] for room in rooms if room in runtime_state.DANMAKU_PENDING}
+    if not batches:
+        return
+    _store_batches(batches)
+    runtime_state.DANMAKU_RECOVERY_ROOMS.update(batches)
+    for room in batches:
         del runtime_state.DANMAKU_PENDING[room]
+
+
+def start_collection() -> None:
+    global _async_capture
+    _async_capture = True
+
+
+def schedule_capture(room_id: int) -> bool:
+    if not _async_capture:
+        return False
+    if room_id in _captures:
+        return True
+    pending = runtime_state.DANMAKU_PENDING.pop(room_id, None)
+    if pending is None:
+        return True
+    runtime_state.DANMAKU_RECOVERY_ROOMS.add(room_id)
+
+    async def persist():
+        delay = 0.1
+        while True:
+            try:
+                await asyncio.to_thread(_store_batches, {room_id: pending}, True)
+                return
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("[DanmakuRecovery] 待暂存 room_id=%s error_type=%s", room_id, type(exc).__name__)
+                await asyncio.sleep(delay)
+                delay = min(5, delay * 2)
+
+    task = asyncio.create_task(persist(), name=f"danmaku-journal-{room_id}")
+    _captures[room_id] = task
+    task.add_done_callback(lambda _: _captures.pop(room_id, None))
+    return True
+
+
+async def stop_collection() -> None:
+    global _async_capture
+    try:
+        await asyncio.wait_for(asyncio.gather(*_captures.values()), 6)
+    except TimeoutError:
+        logger.error("[DanmakuRecovery] 停机时 SQLite 暂存仍不可写")
+    finally:
+        _async_capture = False
 
 
 def _deliver(db, stream, seq, room, token, data, deadline):
@@ -107,12 +166,9 @@ def _deliver(db, stream, seq, room, token, data, deadline):
         with db:
             db.execute("UPDATE batch SET data=? WHERE seq=?", (json.dumps(data), seq))
 
-    if data["counts"]["total"]:
-        # A SQL commit may succeed even when its reply or the local checkpoint
-        # is lost. Each phase has a cursor in the same transaction as its write.
-        raw_counts = DanmakuCounts(**data["counts"])
-        unknown = Audience(None, None) if data["batches"] or data["audience"] else None
-        if not save(replace(raw_counts, audience=unknown), "t"):
+    if not data.get("merge_write") and data["counts"]["total"]:
+        # Finish the original v1.2.0 two-phase journal format on upgrade.
+        if not save(DanmakuCounts(**data["counts"]), "t"):
             return False
         data["counts"] = asdict(DanmakuCounts())
         checkpoint()
@@ -121,15 +177,26 @@ def _deliver(db, stream, seq, room, token, data, deadline):
             return False
         raw = data["batches"][0]
         batch = SenderBatch(Counter({int(uid): n for uid, n in raw["counts"].items()}), raw["token"])
-        audience = danmaku_metrics.record(scope, batch)
-        # Commit this Redis token before sending the next one to the same scope.
-        data["audience"] = asdict(audience)
+        try:
+            audience = danmaku_metrics.record(scope, batch)
+        except redis.RedisError:
+            # Preserve the raw counters through an outage. Sender detail is
+            # still pending and will be applied by a separate idempotent phase.
+            if data["counts"]["total"] and save(DanmakuCounts(**data["counts"]), "t"):
+                data["counts"] = asdict(DanmakuCounts())
+                checkpoint()
+            raise
+        data["audience"] = asdict(audience) if audience is not None else None
         data["batches"].pop(0)
         checkpoint()
     if time.monotonic() >= deadline:
         return False
     audience = Audience(**data["audience"]) if data["audience"] is not None else None
-    done = audience is None or save(DanmakuCounts(audience=audience), "a")
+    raw_counts = DanmakuCounts(**data["counts"])
+    if raw_counts.total:
+        done = save(replace(raw_counts, audience=audience), "t")
+    else:
+        done = audience is None or save(DanmakuCounts(audience=audience), "a")
     if done:
         with db:
             db.execute("DELETE FROM batch WHERE seq=?", (seq,))
@@ -139,7 +206,7 @@ def _deliver(db, stream, seq, room, token, data, deadline):
 def replay(path: Path, deadline: float) -> None:
     """A failed room retains its order; independent rooms can continue."""
     try:
-        with closing(sqlite3.connect(path)) as db:
+        with closing(connect_journal(path)) as db:
             stream, = db.execute("SELECT id FROM journal").fetchone()
             rooms = [r for r, in db.execute("SELECT DISTINCT room FROM batch ORDER BY room")]
             for room in rooms:
@@ -150,7 +217,7 @@ def replay(path: Path, deadline: float) -> None:
                         break
                     seq, token, data = row
                     try:
-                        if not _deliver(db, stream, seq, room, token, json.loads(data), deadline):
+                        if not _deliver(db, stream, seq, int(str(room).removeprefix("u")), token, json.loads(data), deadline):
                             break
                     except redis.RedisError as exc:
                         logger.warning("[DanmakuRecovery] room=%s 等待 Redis error_type=%s", room, type(exc).__name__)

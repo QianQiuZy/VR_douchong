@@ -6,7 +6,6 @@ from sqlalchemy import (
     Column,
     Date,
     DateTime,
-    Float,
     Index,
     Integer,
     Numeric,
@@ -17,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from .. import DanmakuCounts
 from ..danmaku_metrics import initial_monthly_count
+from ..data_types import MONEY, ROOM_ID
 from ..database import Base
 from ..repositories.live_stats import (
     add_daily_metrics,
@@ -37,11 +37,11 @@ class RoomStatsMonthly(Base):
     """按月累计礼物/上舰/SC；主键：room_id + month"""
 
     __tablename__ = "room_stats_monthly"
-    room_id = Column(Integer, nullable=False)
+    room_id = Column(ROOM_ID, nullable=False)
     month = Column(String(6), nullable=False)
-    gift = Column(Float, default=0.0, nullable=False)
-    guard = Column(Float, default=0.0, nullable=False)
-    super_chat = Column(Float, default=0.0, nullable=False)
+    gift = Column(MONEY, default=0, nullable=False)
+    guard = Column(MONEY, default=0, nullable=False)
+    super_chat = Column(MONEY, default=0, nullable=False)
     payer_count = Column(Integer, default=0, nullable=False)
     danmaku_count = Column(Integer, default=0, nullable=True)
     emoticon_danmaku_count = Column(Integer, nullable=True)
@@ -95,7 +95,7 @@ class RoomBlindBoxMonthly(Base):
 
     __tablename__ = "room_blind_box_monthly"
     id = Column(Integer, primary_key=True, autoincrement=True)
-    room_id = Column(Integer, nullable=False)
+    room_id = Column(ROOM_ID, nullable=False)
     month = Column(String(6), nullable=False)
     blind_box_count = Column(Integer, default=0, nullable=False)
     blind_box_profit = Column(Integer, default=0, nullable=False)
@@ -113,13 +113,13 @@ class RoomLiveStats(Base):
     """按自然日累计直播、流水和去重人数。"""
 
     __tablename__ = "room_live_stats"
-    room_id = Column(Integer, nullable=False)
+    room_id = Column(ROOM_ID, nullable=False)
     date = Column(Date, nullable=False)
     duration = Column(Integer, default=0, nullable=False)
     invalid_live_seconds = Column(Integer, default=0, server_default="0", nullable=False)
-    gift = Column(Numeric(20, 1), default=0, nullable=False)
-    guard = Column(Numeric(20, 0), default=0, nullable=False)
-    super_chat = Column(Numeric(20, 0), default=0, nullable=False)
+    gift = Column(MONEY, default=0, nullable=False)
+    guard = Column(MONEY, default=0, nullable=False)
+    super_chat = Column(MONEY, default=0, nullable=False)
     payer_count = Column(Integer, default=0, nullable=False)
     steel_coin_count = Column(Integer, default=0, nullable=False)
     __table_args__ = (

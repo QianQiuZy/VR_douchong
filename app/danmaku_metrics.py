@@ -12,7 +12,8 @@ from redis.retry import Retry
 
 from . import Audience, DanmakuCounts, PendingDanmaku, SenderBatch
 from .api_cache_store import redis_db_url
-from .config import API_CACHE_PREFIX, REDIS_KEY_TTL_SECONDS, REDIS_URL
+from .config import API_CACHE_PREFIX, REDIS_URL
+from .redis_retention import ARCHIVED_DETAIL_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ COLUMNS = ("danmaku_user_count", "danmaku_status", *RATIOS.values())
 # A room's frozen batches are always replayed in order. The token makes a lost
 # response safe to retry, including after DB3 succeeded and DB4 timed out.
 _RECORD_USERS = """
+if redis.call('EXISTS', KEYS[2]) == 0 and redis.call('HEXISTS', KEYS[3], KEYS[2]) == 1 then return {} end
 local size = redis.call('SCARD', KEYS[1])
 if size < tonumber(redis.call('HGET', KEYS[2], 'users') or '0') then
     redis.call('HSET', KEYS[2], 'partial', 1)
@@ -50,8 +52,8 @@ if redis.call('HGET', KEYS[2], 'batch') ~= ARGV[1] then
     size = redis.call('SCARD', KEYS[1])
     redis.call('HINCRBY', KEYS[2], 'total', ARGV[3])
     redis.call('HSET', KEYS[2], 'batch', ARGV[1], 'users', size)
-    redis.call('EXPIRE', KEYS[1], ARGV[2])
-    redis.call('EXPIRE', KEYS[2], ARGV[2])
+    redis.call('PERSIST', KEYS[1])
+    redis.call('PERSIST', KEYS[2])
 end
 return {size, redis.call('HGET', KEYS[2], 'total'), redis.call('HEXISTS', KEYS[2], 'partial')}
 """
@@ -63,6 +65,7 @@ if redis.call('ZCARD', KEYS[1]) < tonumber(redis.call('HGET', KEYS[2], 'users') 
 end
 """
 _RECORD = _CHECK_RANK + """
+if redis.call('EXISTS', KEYS[2]) == 0 and redis.call('HEXISTS', KEYS[3], KEYS[2]) == 1 then return end
 if redis.call('HGET', KEYS[2], 'batch') == ARGV[1] then return end
 local total = redis.call('HINCRBY', KEYS[2], 'total', ARGV[3])
 redis.call('HINCRBY', KEYS[2], 'unattributed', ARGV[4])
@@ -84,8 +87,8 @@ end
 local previous = redis.call('HGET', KEYS[2], 'state')
 local state = (previous == 'archived' or previous == 'dirty') and 'dirty' or 'live'
 redis.call('HSET', KEYS[2], 'batch', ARGV[1], 'users', n, 'state', state)
-redis.call('EXPIRE', KEYS[1], ARGV[2])
-redis.call('EXPIRE', KEYS[2], ARGV[2])
+redis.call('PERSIST', KEYS[1])
+redis.call('PERSIST', KEYS[2])
 """
 
 _started: datetime.datetime | None = None
@@ -140,45 +143,84 @@ class Scope:
     ranked: bool = True
 
 
-def record(scope: Scope, batch: SenderBatch) -> Audience:
+def record(scope: Scope, batch: SenderBatch) -> Audience | None:
     """Apply one batch; unknown UIDs contribute only to the denominator."""
     start = tracking_start()
     key = f"{PREFIX}:users:{scope.key}"
     valid = {uid: count for uid, count in batch.counts.items() if uid > 0}
-    ttl = max(1, REDIS_KEY_TTL_SECONDS)
-    size, total, partial = map(
-        int,
-        users.eval(
-            _RECORD_USERS,
-            2,
-            key,
-            f"{key}:state",
-            batch.token,
-            ttl,
-            batch.counts.total(),
-            *valid,
-        ),
+    if _expired(users, f"{key}:state"):
+        return None
+    if scope.ranked and _expired(ranks, f"{PREFIX}:summary:{scope.key}"):
+        return None
+    result = users.eval(
+        _RECORD_USERS, 3, key, f"{key}:state", _retention_key(),
+        batch.token, 0, batch.counts.total(), *valid,
     )
+    if not result:
+        return None
+    size, total, partial = map(int, result)
     if scope.ranked:
         summary = f"{PREFIX}:summary:{scope.key}"
         args = [item for pair in valid.items() for item in pair]
         with ranks.pipeline() as pipe:
             pipe.eval(
                 _RECORD,
-                2,
+                3,
                 f"{PREFIX}:rank:{scope.key}",
                 summary,
+                _retention_key(),
                 batch.token,
-                ttl,
+                0,
                 batch.counts.total(),
                 batch.counts.total() - sum(valid.values()),
                 *args,
             )
             pipe.hmget(summary, "users", "total", "rank_partial")
             n, ranked_total, rank_partial = pipe.execute()[-1]
+        if n is None or ranked_total is None:
+            return None
         if (not rank_partial and int(n) != size) or int(ranked_total) != total:
             return Audience(None, total)
     return Audience(size if scope.start >= start and not partial else None, total)
+
+
+def _retention_key() -> str:
+    return f"{PREFIX}:retention"
+
+_SEAL = """
+local count = redis.call('HGET', KEYS[2], 'total')
+if not count then
+    redis.call('HSETNX', KEYS[3], KEYS[2], '')
+    return 1
+end
+if count ~= ARGV[1] then return 0 end
+local batch = redis.call('HGET', KEYS[2], 'batch')
+local previous = redis.call('HGET', KEYS[3], KEYS[2])
+if previous ~= batch then
+    redis.call('HSET', KEYS[3], KEYS[2], batch)
+    redis.call('EXPIREAT', KEYS[1], ARGV[2])
+    redis.call('EXPIREAT', KEYS[2], ARGV[2])
+end
+return 1
+"""
+_EXPIRED = """
+return redis.call('EXISTS', KEYS[1]) == 0 and redis.call('HEXISTS', KEYS[2], KEYS[1]) == 1
+"""
+
+
+def _expired(client, key: str) -> bool:
+    return bool(client.eval(_EXPIRED, 2, key, _retention_key()))
+
+
+def expire_archived(scope: str, total: int, archived_at: int, *, ranked: bool) -> bool:
+    expiry = archived_at + ARCHIVED_DETAIL_SECONDS
+    key = f"{PREFIX}:users:{scope}"
+    users_done = users.eval(_SEAL, 3, key, f"{key}:state", _retention_key(), total, expiry)
+    if not ranked:
+        return bool(users_done)
+    ranks_done = ranks.eval(_SEAL, 3, f"{PREFIX}:rank:{scope}", f"{PREFIX}:summary:{scope}",
+                           _retention_key(), total, expiry)
+    return bool(users_done and ranks_done)
 
 
 def prepare(

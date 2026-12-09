@@ -8,7 +8,8 @@ from dataclasses import dataclass
 
 import redis
 
-from .config import REDIS_KEY_TTL_SECONDS, REDIS_URL
+from .config import REDIS_URL
+from .redis_retention import RETAIN_SCRIPT
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ class SetAddResult:
 
     added: bool
     size: int | None
+    legacy: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,18 +37,82 @@ class PayerRegistration:
 _client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 
 
-def _add(key: str, member: int) -> SetAddResult:
-    try:
-        added = bool(_client.sadd(key, str(member)))
-        _ = _client.expire(key, REDIS_KEY_TTL_SECONDS)
-        return SetAddResult(added, int(_client.scard(key)))
-    except redis.RedisError as exc:
-        logger.error("[Redis] UID去重失败 key=%s: %s", key, exc)
-        return SetAddResult(False, None)
+_RECEIPTS = "vr:metrics:retention"
+_STEEL_CUTOVER = "vr:steel:room-cutover"
+
+
+_ADD = """
+local key = KEYS[1]
+local cutover = redis.call('GET', KEYS[3])
+if not cutover then
+    local previous = 'vr:steel:' .. ARGV[6]
+    cutover = ARGV[2]
+    if redis.call('EXISTS', previous) == 0 then cutover = ARGV[6] end
+    redis.call('SET', KEYS[3], cutover)
+end
+if ARGV[3] ~= '' then
+    if ARGV[3] < cutover then
+        if redis.call('EXISTS', ARGV[4]) == 0 then return {0, false} end
+        key = ARGV[4]
+    end
+end
+if redis.call('EXISTS', key) == 0 and redis.call('HEXISTS', KEYS[2], key) == 1 then
+    return {0, false}
+end
+local added = redis.call('SADD', key, unpack(ARGV, 7))
+if key == ARGV[4] and ARGV[5] ~= '' then
+    local saved = redis.call('HGET', key .. ':events', ARGV[5])
+    if saved then
+        added = tonumber(saved)
+    else
+        redis.call('HSET', key .. ':events', ARGV[5], added)
+    end
+end
+if key == ARGV[4] then
+    local ttl = redis.call('PTTL', key)
+    if ttl >= 0 then redis.call('PEXPIRE', key .. ':events', ttl) end
+elseif added > 0 or redis.call('HEXISTS', KEYS[2], key) == 0 then
+    redis.call('PERSIST', key)
+end
+return {added, redis.call('SCARD', key), key}
+"""
 
 
 def _date_key(value: datetime.date) -> str:
     return value.strftime("%Y%m%d")
+
+
+def _add_many(memberships, *, steel_date="", legacy_key="", strict=False, payment_token=""):
+    from .runtime_state import SHANGHAI
+
+    # Fresh deployments can use room scope immediately. Existing installations
+    # keep today's global key until Shanghai midnight.
+    today = datetime.datetime.now(SHANGHAI).date()
+    tomorrow = _date_key(today + datetime.timedelta(days=1))
+    try:
+        with _client.pipeline(transaction=False) as pipe:
+            for name, (key, members) in memberships.items():
+                # Chunk opening/backfill sets too, since Redis Lua unpack has a stack limit.
+                members = tuple(members)
+                for i in range(0, len(members), 1000):
+                    pipe.eval(_ADD, 3, key, _RECEIPTS, _STEEL_CUTOVER, key, tomorrow,
+                              steel_date if name == "steel" else "", legacy_key, payment_token, _date_key(today),
+                              *members[i:i + 1000])
+            raw = iter(pipe.execute())
+        results = {}
+        for name, (_, members) in memberships.items():
+            chunks = [next(raw) for _ in range(0, len(members), 1000)]
+            count, keys = chunks[-1][1], chunks[-1][2:]
+            results[name] = SetAddResult(
+                any(chunk[0] for chunk in chunks), int(count) if count is not None else None,
+                bool(keys and keys[0] == legacy_key),
+            )
+        return results
+    except redis.RedisError as exc:
+        if strict:
+            raise
+        logger.error("[Redis] UID登记失败 error_type=%s", type(exc).__name__)
+        return {name: SetAddResult(False, None) for name in memberships}
 
 
 def register_payer(
@@ -57,20 +123,36 @@ def register_payer(
     event_date: datetime.date,
     month: str,
     steel_coin: bool = False,
+    *,
+    strict: bool = False,
+    payment_token: str = "",
 ) -> PayerRegistration:
-    """Register one UID at session, bucket, room-day, and room-month scopes."""
-    session_result = None
-    bucket_result = None
+    """Register the paid UID in every scope in one Redis round trip."""
+    day = _date_key(event_date)
+    members = {
+        "daily": (f"vr:payer:day:{day}:{room_id}", (uid,)),
+        "monthly": (f"vr:payer:month:{month}:{room_id}", (uid,)),
+    }
     if session_id is not None:
-        session_result = _add(f"vr:payer:session:{session_id}", uid)
+        members["session"] = (f"vr:payer:session:{session_id}", (uid,))
         if bucket_index is not None:
-            bucket_result = _add(f"vr:payer:bucket:{session_id}:{bucket_index}", uid)
-    daily_result = _add(f"vr:payer:day:{_date_key(event_date)}:{room_id}", uid)
-    monthly_result = _add(f"vr:payer:month:{month}:{room_id}", uid)
-    steel_result = None
+            members["bucket"] = (f"vr:payer:bucket:{session_id}:{bucket_index}", (uid,))
     if steel_coin:
-        steel_result = _add(f"vr:steel:{_date_key(event_date)}", uid)
-    return PayerRegistration(session_result, bucket_result, daily_result, monthly_result, steel_result)
+        members["steel"] = (f"vr:steel:{day}:{room_id}", (uid,))
+    result = _add_many(members, steel_date=day, legacy_key=f"vr:steel:{day}",
+                       strict=strict, payment_token=payment_token)
+    return PayerRegistration(result.get("session"), result.get("bucket"), result["daily"],
+                             result["monthly"], result.get("steel"))
+
+
+def expire_archived(scopes: dict[str, tuple[int, int]]) -> set[str]:
+    """Only a new committed archive for a changed set sets a new deadline."""
+    from .redis_retention import ARCHIVED_DETAIL_SECONDS
+
+    with _client.pipeline(transaction=False) as pipe:
+        for key, (count, archived_at) in scopes.items():
+            pipe.eval(RETAIN_SCRIPT, 2, key, _RECEIPTS, archived_at + ARCHIVED_DETAIL_SECONDS, count)
+        return {key for key, applied in zip(scopes, pipe.execute(), strict=True) if applied}
 
 
 def restore_session_payers(session_id: int, last_bucket: int, expected: int) -> None:
@@ -84,7 +166,7 @@ def restore_session_payers(session_id: int, last_bucket: int, expected: int) -> 
         sources = [key, *(f"vr:payer:bucket:{session_id}:{i}" for i in range(last_bucket + 1))]
         with _client.pipeline(transaction=True) as pipe:
             pipe.sunionstore(key, sources)
-            pipe.expire(key, REDIS_KEY_TTL_SECONDS)
+            pipe.persist(key)
             restored, _ = pipe.execute()
         if restored < expected:
             logger.warning("[Redis] 旧场次付费 UID 明细不完整 session_id=%s recovered=%s expected=%s",
@@ -101,18 +183,7 @@ def opening_payer_sizes(session_id: int, groups) -> tuple[int, dict[int, int]]:
     session_key = f"vr:payer:session:{session_id}"
     memberships = {session_key: set().union(*buckets.values())}
     memberships.update({f"vr:payer:bucket:{session_id}:{i}": uids for i, uids in buckets.items()})
-    with _client.pipeline(transaction=True) as pipe:
-        for key, members in memberships.items():
-            pipe.sadd(key, *members)
-            pipe.expire(key, REDIS_KEY_TTL_SECONDS)
-            pipe.scard(key)
-        sizes = pipe.execute()[2::3]
-    return sizes[0], dict(zip(buckets, sizes[1:], strict=True))
-
-
-def delete_session_keys(session_id: int) -> None:
-    """Delete the long-lived session set after a session has been closed."""
-    try:
-        _ = _client.delete(f"vr:payer:session:{session_id}")
-    except redis.RedisError as exc:
-        logger.warning("[Redis] 清理场次UID集合失败 session_id=%s: %s", session_id, exc)
+    results = _add_many({key: (key, members) for key, members in memberships.items()}, strict=True)
+    return results[session_key].size or 0, {
+        index: results[f"vr:payer:bucket:{session_id}:{index}"].size or 0 for index in buckets
+    }

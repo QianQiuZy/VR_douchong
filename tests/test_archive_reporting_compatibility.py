@@ -10,10 +10,12 @@ def test_archive_scheduler_current_dispatch_order(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr(bootstrap.archive_service, "closed_session_ids", lambda _cutoff: (1,))
 
-    async def fake_to_thread(job, _month, **_kwargs):
+    async def fake_to_thread(job, *_args, **_kwargs):
         calls.append(job.__name__)
+        if job is bootstrap.archive_service.closed_session_ids:
+            return (1,)
 
-    monkeypatch.setattr(bootstrap.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(bootstrap, "_archive_io", fake_to_thread)
 
     # Given: archive thread dispatch is replaced with a side-effect-free recorder.
     # When: one monthly archive operation is run directly.
@@ -27,7 +29,9 @@ def test_archive_scheduler_current_dispatch_order(monkeypatch) -> None:
         "archive_room_entry_log",
         "archive_whale_month",
         "archive_danmaku_metrics",
+        "<lambda>",
         "archive_live_session",
+        "refresh_retention",
     ]
 
 

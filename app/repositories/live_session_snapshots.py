@@ -8,6 +8,7 @@ from .. import danmaku_metrics, runtime_state
 from ..database import Session
 from .danmaku import claim_replay
 from .history import notify_history_change
+from .metric_archive import remember
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,9 @@ def add_danmaku_by_id(model, session_id: int, counts: DanmakuCounts) -> bool:
             return False
         _add_danmaku_counts(row, counts)
         settlement = None
-        if counts.audience is not None:
+        if counts.audience is not None and (
+            counts.audience.total == row.danmaku_count or row.danmaku_status not in ("archived", "partial")
+        ):
             row.danmaku_user_count = counts.audience.count if counts.audience.total == row.danmaku_count else None
             row.danmaku_status = "collecting"
             if row.end_time is not None:
@@ -148,6 +151,8 @@ def add_danmaku_by_id(model, session_id: int, counts: DanmakuCounts) -> bool:
                 if row.room_id not in runtime_state.DANMAKU_RECOVERY_ROOMS:
                     settlement = danmaku_metrics.settle(row, f"session:{session_id}", row.start_time)
         changed_month = getattr(row, "month", None)
+        if settlement and settlement.batch:
+            remember(session, "ranked", {f"session:{session_id}": row.danmaku_count})
         session.commit()
         if settlement:
             settlement.committed()

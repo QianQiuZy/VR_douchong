@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
+import re
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -50,11 +54,15 @@ class ApiLogFormatter(logging.Formatter):
 
 
 class ApiLogHandler(BaseRotatingHandler):
-    """One process/handler owns api.log; archives are retained without deletion."""
+    """Rotate immediately and maintain archives in a separate thread."""
 
-    def __init__(self, path: Path, project_name: str, max_bytes: int = API_LOG_MAX_BYTES):
+    def __init__(self, path: Path, project_name: str, max_bytes: int = API_LOG_MAX_BYTES,
+                 *, compress: bool = True, retention_days: int = 30):
         self.project_name = project_name
         self.max_bytes = max_bytes
+        self.compress = compress
+        self.retention_days = retention_days
+        self.maintenance = ThreadPoolExecutor(max_workers=1, thread_name_prefix="api-log-archive")
         path.parent.mkdir(parents=True, exist_ok=True)
         (path.parent / "api-history_logs").mkdir(exist_ok=True)
         # Open at explicit startup so permission/path errors fail visibly then.
@@ -79,11 +87,39 @@ class ApiLogHandler(BaseRotatingHandler):
         prefix = f"{self.project_name}_{stamp}"
         target = history / f"{prefix}_log.log"
         collision = 0
-        while target.exists():
+        while target.exists() or target.with_suffix(".log.gz").exists():
             collision += 1
             target = history / f"{prefix}_{collision:03d}_log.log"
         source.rename(target)
         self.stream = self._open()
+        self.maintenance.submit(self._maintain, target)
+
+    def _maintain(self, target: Path) -> None:
+        try:
+            if self.compress:
+                compressed = target.with_suffix(".log.gz")
+                staging = compressed.with_suffix(".gz.tmp")
+                try:
+                    with target.open("rb") as src, gzip.open(staging, "wb", compresslevel=3) as dest:
+                        shutil.copyfileobj(src, dest)
+                    staging.replace(compressed)
+                    target.unlink()
+                finally:
+                    staging.unlink(missing_ok=True)
+            if self.retention_days > 0:
+                cutoff = (datetime.now(SHANGHAI) - timedelta(days=self.retention_days)).timestamp()
+                pattern = re.compile(re.escape(self.project_name) + r"_\d{4}-\d\d-\d\d_\d{6}(?:_\d+)?_log\.log(?:\.gz)?")
+                for archive in target.parent.iterdir():
+                    if pattern.fullmatch(archive.name) and archive.stat().st_mtime < cutoff:
+                        archive.unlink()
+        except OSError:
+            # Keep any uncompressed archive on failure. Do not log through
+            # this handler from its own background thread.
+            self.handleError(logging.makeLogRecord({"msg": "API log archive maintenance failed"}))
+
+    def close(self):
+        self.maintenance.shutdown(wait=True)
+        super().close()
 
 
 def configure_logging() -> ApiLogHandler:
@@ -96,7 +132,8 @@ def configure_logging() -> ApiLogHandler:
         if isinstance(handler, ApiLogHandler) and Path(handler.baseFilename) == path:
             return handler
 
-    api_handler = ApiLogHandler(path, config.API_LOG_PROJECT_NAME)
+    api_handler = ApiLogHandler(path, config.API_LOG_PROJECT_NAME, compress=config.API_LOG_COMPRESS,
+                                retention_days=config.API_LOG_RETENTION_DAYS)
     api_handler.addFilter(ApiLogFilter())
     api_handler.setFormatter(ApiLogFormatter(
         "%(asctime)s - %(levelname)s - %(name)s - request_id=%(request_id)s - %(message)s"

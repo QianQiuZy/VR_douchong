@@ -193,7 +193,10 @@ def gift_module():
 def isolated_red_pockets(monkeypatch):
     from app import event_ingestion
 
+    from app.payment_attribution import Attribution
+
     monkeypatch.setattr(event_ingestion, "red_pocket_monitor", event_ingestion.RedPocketMonitor())
+    monkeypatch.setattr(event_ingestion, "attribution", Attribution())
 
 
 @pytest.fixture(autouse=True)
@@ -282,3 +285,37 @@ def clean_room_registry(monkeypatch):
         gift.ROOM_IDS.extend(original_ids)
         gift.ROOM_ANCHORS.clear()
         gift.ROOM_ANCHORS.update(original_anchors)
+
+
+def mock_memory_usage(client, monkeypatch):
+    # Substitute only the MEMORY command in the same production pipeline.
+    class OfflinePipeline:
+        def __init__(self, pipeline):
+            self.pipeline = pipeline
+            self.memory_keys = []
+
+        def __enter__(self):
+            self.pipeline.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.pipeline.__exit__(*exc)
+
+        def __len__(self):
+            return len(self.memory_keys) + len(self.pipeline)
+
+        def __getattr__(self, name):
+            return getattr(self.pipeline, name)
+
+        def memory_usage(self, key):
+            self.memory_keys.append(key)
+
+        def execute(self):
+            if not self.memory_keys:
+                return self.pipeline.execute()
+            sizes = [sum(len(k) + len(v) for k, v in client.hgetall(key).items()) for key in self.memory_keys]
+            self.memory_keys.clear()
+            return sizes
+
+    original = client.pipeline
+    monkeypatch.setattr(client, "pipeline", lambda *a, **kw: OfflinePipeline(original(*a, **kw)))

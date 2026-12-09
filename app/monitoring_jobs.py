@@ -14,6 +14,7 @@ from dataclasses import replace
 import redis
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import ws_metric_sampling
 from . import (
     DanmakuCounts,
     danmaku_metrics,
@@ -167,6 +168,8 @@ def flush_pending_danmaku_for_room(
     session_id: int | None = None,
     event_time: datetime.datetime | None = None,
 ) -> None:
+    if danmaku_recovery.schedule_capture(room_id):
+        return
     pending = runtime_state.DANMAKU_PENDING.get(room_id)
     if pending is None:
         return
@@ -277,6 +280,14 @@ async def daily_attention_worker() -> None:
             runtime_state.DAILY_ATTENTION_QUEUE.task_done()
 
 
+async def fetch_fans_sample(uid, room_id, *, boundary=False):
+    sample = None if boundary else ws_metric_sampling.calibrated(room_id, "fans")
+    if sample is None:
+        sample = await bilibili_gateway.fetch_fans_count(uid, room_id)
+        ws_metric_sampling.compare(room_id, "fans", sample)
+    return sample
+
+
 async def guard_fans_worker() -> None:
     while True:
         room_id, session_id, phase = await runtime_state.GUARD_FANS_QUEUE.get()
@@ -296,7 +307,7 @@ async def guard_fans_worker() -> None:
                         LiveSession.update_end_counts(session_id, guard_1=guard_1, guard_2=guard_2, guard_3=guard_3)
             await asyncio.sleep(1.0)
             with _isolate_job("fans_snapshot", room_id):
-                fans = await bilibili_gateway.fetch_fans_count(uid, room_id)
+                fans = await fetch_fans_sample(uid, room_id, boundary=phase in ("start", "end"))
                 if fans is not None:
                     runtime_state.FANS_COUNT[room_id] = fans
                     if session_id and phase == "start":
@@ -335,7 +346,7 @@ async def daily_fans_worker() -> None:
                 logger.warning("[Fans] room_id=%s 未找到 uid，跳过每日快照", room_id)
                 continue
             with _isolate_job("daily_fans", room_id):
-                fans = await bilibili_gateway.fetch_fans_count(uid, room_id)
+                fans = await fetch_fans_sample(uid, room_id)
                 if fans is not None:
                     runtime_state.FANS_COUNT[room_id] = fans
                     Attention.upsert_daily_fans(room_id, target_date, fans)
@@ -418,7 +429,10 @@ async def concurrency_poll_scheduler() -> None:
             if uid is None or session_id is None:
                 continue
             with _isolate_job("concurrency_poll", room_id):
-                count = await bilibili_gateway.fetch_contribution_count(uid, room_id)
+                count = ws_metric_sampling.calibrated(room_id, "concurrency")
+                if count is None:
+                    count = await bilibili_gateway.fetch_contribution_count(uid, room_id)
+                    ws_metric_sampling.compare(room_id, "concurrency", count)
                 if (count is not None and runtime_state.event_session(room_id) == session_id
                         and runtime_state.LAST_STATUS.get(room_id, 0) == 1):
                     update_concurrency_cache(room_id, session_id, count)
@@ -647,6 +661,7 @@ def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms 
     now = _now()
     if valid_room_status(info, room_id):
         status = str(info["live_status"])
+        ws_metric_sampling.compare(room_id, "status", int(status))
         if startup is not None and not startup.finished:
             if status == "1":
                 startup.live_rooms.add(room_id)

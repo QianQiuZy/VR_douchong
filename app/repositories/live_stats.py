@@ -18,6 +18,7 @@ from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as OrmSession
 
+from ..data_types import ROOM_ID, money
 from ..database import Session, engine
 from .history import notify_history_change
 from .tables import (
@@ -140,6 +141,10 @@ def move_daily_stats(conn, archive: str, start: datetime.date, end: datetime.dat
         batch = {"keys": keys[offset:offset + 500]}
         conn.execute(copy, batch)
         conn.execute(delete, batch)
+    from .metric_archive import remember_days, remember_legacy_steel
+
+    remember_days(conn, archive, keys)
+    remember_legacy_steel(conn, archive, (day for _, day in keys))
     return len(keys)
 
 
@@ -154,6 +159,7 @@ def add_daily_metrics(
     steel_coin_delta: int = 0,
 ) -> None:
     """Immediately upsert room-day money and absolute/delta counters."""
+    gift, guard, super_chat = map(money, (gift, guard, super_chat))
     month_code = month_str(datetime.datetime.combine(date_value, datetime.time.min))
     session = Session()
     try:
@@ -197,6 +203,12 @@ def add_daily_metrics(
                     "steel_coin_delta": int(steel_coin_delta),
                 },
             )
+            from .metric_archive import remember_days, remember_legacy_steel, remember_month_payers
+
+            if payer_count is not None or steel_coin_delta:
+                remember_days(session, table_name, [(room_id, date_value)])
+                remember_month_payers(session, table_name, month_code, *month_range(month_code), room_id=room_id)
+                remember_legacy_steel(session, table_name, [date_value])
         session.commit()
         notify_history_change(month_code)
     except SQLAlchemyError as exc:
@@ -231,7 +243,7 @@ def month_aggregate_for_month(
                         "COALESCE(SUM(CASE WHEN duration >= 7200 THEN 1 ELSE 0 END), 0) ",
                         f"FROM `{table_name}` WHERE room_id IN :room_ids ",
                         "AND date >= :start AND date < :end GROUP BY room_id",
-                    ))).bindparams(bindparam("room_ids", expanding=True)).columns(column("room_id", Integer), column("total_sec", Integer), column("eff_days", Integer)),
+                    ))).bindparams(bindparam("room_ids", expanding=True)).columns(column("room_id", ROOM_ID), column("total_sec", Integer), column("eff_days", Integer)),
                     {"room_ids": room_id, "start": start, "end": end},
                 ).all()
                 return {row_id: (int(total_sec or 0), int(eff_days or 0)) for row_id, total_sec, eff_days in archive_rows}
@@ -297,7 +309,7 @@ def month_steel_coin_for_month(
                         "SELECT room_id, COALESCE(SUM(`steel_coin_count`), 0) ",
                         f"FROM `{table_name}` WHERE room_id IN :room_ids ",
                         "AND date >= :start AND date < :end GROUP BY room_id",
-                    ))).bindparams(bindparam("room_ids", expanding=True)).columns(column("room_id", Integer), column("steel_coin_count", Integer)),
+                    ))).bindparams(bindparam("room_ids", expanding=True)).columns(column("room_id", ROOM_ID), column("steel_coin_count", Integer)),
                     {"room_ids": room_id, "start": start, "end": end},
                 ).all()
                 return {row_id: int(value or 0) for row_id, value in archive_rows}

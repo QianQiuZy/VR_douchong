@@ -22,7 +22,7 @@ def test_room_live_stats_model_uses_exact_money_types():
     # Then their precision and scale match the production schema
     assert [(columns[name].type.precision, columns[name].type.scale) for name in (
         "gift", "guard", "super_chat"
-    )] == [(20, 1), (20, 0), (20, 0)]
+    )] == [(20, 3)] * 3
     assert all(isinstance(columns[name].type, Numeric) and not isinstance(columns[name].type, FLOAT)
                for name in ("gift", "guard", "super_chat"))
 

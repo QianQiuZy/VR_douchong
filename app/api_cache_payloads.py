@@ -268,10 +268,18 @@ class PayloadBuilder:
         aggregates = daily_aggregates(snapshot.tables["room_live_stats"])
         session_rooms = {int(row["room_id"]) for row in snapshot.tables["live_session"]}
         values = self.summary_values(month, snapshot.base, aggregates, session_rooms)
-        values[api_app.ENTRY_PATH] = encode(
-            {"items": api_app._serialize_entry_rows(snapshot.tables.get("room_entry_log", []))}
-        )
+        entries = api_app._serialize_entry_rows(snapshot.tables.get("room_entry_log", []))
+        by_room = defaultdict(list)
+        by_uid = defaultdict(list)
+        for entry in entries:
+            by_room[entry["room_id"]].append(entry)
+            by_uid[entry["uid"]].append(entry)
+        values[api_app.ENTRY_PATH] = encode({"items": entries})
         values[f"_empty:{api_app.ENTRY_PATH}"] = encode({"items": []})
+        for mode, index in (("room", by_room), ("uid", by_uid)):
+            for ident, items in index.items():
+                values[f"{api_app.ENTRY_PATH}:{mode}:{ident}"] = encode({"items": items})
+        values["_entry-index"] = b"1"
         if current:
             values[api_app.RECENT_PATH] = encode(
                 {"items": api_app._serialize_entry_rows(snapshot.recent_entries)}

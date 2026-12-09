@@ -10,6 +10,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..database import engine
+from ..runtime_state import SHANGHAI
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ class ReportTableMetadata:
 
 def month_str(dt: datetime.datetime | None = None) -> str:
     """Return the runtime month code for a datetime or the current instant."""
-    dt = dt or datetime.datetime.now().astimezone().replace(tzinfo=None)
+    dt = dt or datetime.datetime.now(SHANGHAI).replace(tzinfo=None)
     return dt.strftime("%Y%m")
 
 

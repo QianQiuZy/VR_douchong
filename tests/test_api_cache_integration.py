@@ -392,7 +392,7 @@ def test_whale_archive_upsert_preserves_monthly_amounts_and_updates_ratios(servi
     whale_archive._persist_metrics(111111, "190001", empty)
     with engine.connect() as connection:
         updated = connection.execute(monthly, {"room_id": 111111}).one()
-        assert updated[:5] == (1.5, 0, 0, None, "archived")
+        assert updated[:5] == (1.5, 0, 40, Decimal("0.4"), "archived")
 
 
 @pytest.fixture
@@ -1103,11 +1103,11 @@ def test_real_room_visibility_keeps_mysql_writes_and_complete_snapshots(services
 def opening_ws(services, monkeypatch, tmp_path):
     from asyncio import Queue
     from app import metrics_runtime
-    from app.repositories import live_sessions, live_session_snapshots, live_stats, monthly, session_15m, session_duration, super_chat
+    from app.repositories import live_sessions, live_session_snapshots, live_stats, monthly, payments, session_15m, session_duration, super_chat
 
     _, _, factory, first_day = services
     monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
-    for module in (monthly, live_sessions, live_session_snapshots, live_stats, session_15m, session_duration, super_chat):
+    for module in (monthly, payments, live_sessions, live_session_snapshots, live_stats, session_15m, session_duration, super_chat):
         monkeypatch.setattr(module, "Session", factory)
     for key in ("CURRENT_SESSIONS", "STREAM_STARTS", "LAST_STATUS", "LIVE_INFO", "CONCURRENCY_CACHE",
                 "PENDING_SESSION_ENDS", "DANMAKU_PENDING"):
@@ -1132,7 +1132,7 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
     month = start.strftime("%Y%m")
     whale_prefixes = (
         whale_metrics.WHALE_TOTALS_PREFIX, whale_metrics.WHALE_STATE_PREFIX,
-        whale_metrics._UID_PREFIX, whale_metrics._DEDUPE_PREFIX,
+        whale_metrics._UID_PREFIX, whale_metrics._DEDUPE_PREFIX, whale_metrics._RANK_PREFIX,
     )
     whale_keys = [f"{prefix}:{month}:{room}" for prefix in whale_prefixes]
     whale_client = whale_metrics._client
@@ -1143,6 +1143,8 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
     monkeypatch.setattr(danmaku_metrics, "_started", first_day)
     payer_client = redis.Redis(host="127.0.0.1", port=int(os.environ["VR_CACHE_TEST_REDIS_PORT"]), db=12)
     monkeypatch.setattr(redis_metrics, "_client", payer_client)
+    payer_client.set("vr:steel:room-cutover", start.strftime("%Y%m%d"))
+    request.addfinalizer(lambda: payer_client.delete(f"vr:steel:{start:%Y%m%d}:{room}"))
     handler = event_ingestion.MyHandler()
     offline = {"live_status": 0}
     live = {"live_status": 1, "live_time": timestamp}
@@ -1254,10 +1256,9 @@ def test_opening_payment_retry_preserves_event_buckets(opening_ws, monkeypatch, 
 
 @pytest.mark.parametrize("failure", ["redis_unavailable", "lost_sql_ack"])
 def test_opening_payments_survive_collector_restart(opening_ws, monkeypatch, request, failure):
-    from types import SimpleNamespace
     from sqlalchemy.exc import SQLAlchemyError
-    from app import bootstrap, event_ingestion, metrics_runtime, monitoring_jobs, redis_metrics
-    from app.repositories import session_15m
+    from app import bootstrap, metrics_runtime, monitoring_jobs, redis_metrics
+    from app.repositories import payments, session_15m
 
     factory, start = opening_ws
     room = 742003
@@ -1266,10 +1267,9 @@ def test_opening_payments_survive_collector_restart(opening_ws, monkeypatch, req
     payer_client = redis.Redis.from_url(redis_url, decode_responses=True)
     monkeypatch.setattr(redis_metrics, "_client", payer_client)
     assert monitoring_jobs._apply_room_status(room, {"live_status": 0}, start)
-    event_ingestion.MyHandler()._on_gift(SimpleNamespace(room_id=room), SimpleNamespace(
-        gift_name="gift", uid=101, uname="QA", num=1, timestamp=int(now.timestamp()),
-        coin_type="gold", total_price=5000, total_coin=5000, is_blind_box=False,
-    ))
+    payments.persist_payment(payments.Payment.create(room, now, 101, "gift", 5000, ("legacy:1",)))
+    # Exercise restoration of a v1.2.0 opening-payment journal in a new process.
+    runtime_state.WS_EVENT_BUFFERS[room].add(room, now, {"gift": 5}, 101)
 
     def interrupted_redis(*args):
         raise redis.ConnectionError("synthetic outage")
@@ -1577,7 +1577,8 @@ def test_hot_restart_continues_open_session_and_partial_bucket(services, monkeyp
     assert client.scard(f"vr:payer:session:{sid}") == 3
     metrics_runtime.flush_session(sid, when(33))
     LiveSession.close_session_by_id(sid, when(33))
-    assert not client.exists(f"vr:payer:session:{sid}")
+    assert client.scard(f"vr:payer:session:{sid}") == 3
+    assert client.ttl(f"vr:payer:session:{sid}") == -1  # Physical session archive follows the close.
     with factory() as sql:
         parent = sql.get(LiveSession, sid)
         assert (parent.payer_count, parent.start_time, parent.end_time) == (3, start, when(33))
@@ -1929,3 +1930,203 @@ def test_duration_backfill_preview_archive_and_replay(services, monkeypatch):
             for name in ("live_session_199912", "live_session_15m_stats_199912",
                          "room_live_stats_199912", "room_live_stats_200001"):
                 conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
+
+
+def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monkeypatch):
+    from dataclasses import replace
+    from sqlalchemy.exc import OperationalError
+
+    from conftest import _ORIG_INSPECT
+
+    from app import metrics_runtime, redis_metrics
+    from app.repositories import payments, session_15m, tables
+
+    store, engine, factory, start = services
+    original_inspect = _ORIG_INSPECT
+    start = datetime.datetime.combine(datetime.datetime.now(runtime_state.SHANGHAI).date(), datetime.time())
+    monkeypatch.setattr(tables, "engine", engine)
+    monkeypatch.setattr(tables, "inspect", original_inspect)
+    monkeypatch.setattr(session_15m, "inspect", original_inspect)
+    monkeypatch.setattr(session_15m, "Session", factory)
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(metrics_runtime, "_buckets", {})
+    room, other = 3_000_000_011, 3_000_000_012
+    monkeypatch.setattr(runtime_state, "CURRENT_SESSIONS", {room: 41})
+    monkeypatch.setattr(runtime_state, "ROOM_IDS", [room, other])
+    whale_client = whale_metrics._client
+    for rid in (room, other):
+        whale_client.delete(*whale_metrics._keys(rid, month_str(start))[:-1])
+    with factory.begin() as db:
+        db.add(RoomInfo(room_id=room, anchor_name="large-room"))
+        db.add(LiveSession(id=41, room_id=room, start_time=start, month=month_str(start)))
+    metrics_runtime.start_session(41, room, start)
+    metrics_runtime.record_concurrency(41, start + datetime.timedelta(minutes=16), 7)
+    when = start + datetime.timedelta(minutes=1)
+    target = metrics_runtime.danmaku_bucket_target(41, when)
+    assert metrics_runtime.current_bucket_index(41, when) == target.bucket_index == 0
+
+    amount = 100000000000000
+    first = payments.Payment.create(room, when, 1, "gift", amount, ("gift:abc:5:0",), target=target)
+    payments.persist_payment(first)
+    second = payments.Payment.create(room, when, 2, "gift", 1, ("gift:def:9:0", "gift:alias:9:0"),
+                                     target=target, blind_count=1, blind_profit=-10)
+    original_attach = payments._attach
+
+    def fail_parent(*args):
+        original_attach(*args)
+        raise OperationalError("attach", {}, RuntimeError("rollback transaction"))
+
+    monkeypatch.setattr(payments, "_attach", fail_parent)
+    with pytest.raises(OperationalError):
+        payments.persist_payment(second)
+    monkeypatch.setattr(payments, "_attach", original_attach)
+
+    # Fail after the transaction context has committed to exercise the retry
+    # seen by the durable worker rather than a second connection's guess.
+    class LostReply:
+        @staticmethod
+        def begin():
+            from contextlib import contextmanager
+
+            @contextmanager
+            def transaction():
+                with factory.begin() as db:
+                    yield db
+                raise OperationalError("commit", {}, RuntimeError("commit reply lost"))
+
+            return transaction()
+
+    monkeypatch.setattr(payments, "Session", LostReply)
+    with pytest.raises(OperationalError):
+        payments.persist_payment(second)
+    monkeypatch.setattr(payments, "Session", factory)
+    assert payments.persist_payment(second)
+    assert not payments.persist_payment(replace(second, token=uuid.uuid4().hex, identities=("gift:alias:9:0",)))
+    for i in range(10):
+        payments.persist_payment(payments.Payment.create(room, when, 2, "gift", 1, (f"gift:small:{i}",), target=target))
+
+    sc = payments.Payment.create(room, when, 2, "super_chat", 2000, ("sc:777",), target=target,
+                                 steel=True, sc_log=("viewer", "synthetic"))
+    payments.persist_payment(sc)
+    assert not payments.persist_payment(replace(sc, token=uuid.uuid4().hex))
+    payments.persist_payment(replace(sc, token=uuid.uuid4().hex, identities=("sc:778",)))
+    payments.persist_payment(replace(sc, token=uuid.uuid4().hex, room_id=other, target=None))
+    metrics_runtime.checkpoint_session(41, start + datetime.timedelta(minutes=17))
+
+    expected = Decimal("100000000000.011")
+    with factory() as db:
+        assert db.get(RoomStatsMonthly, (room, month_str(when))).gift == expected
+        assert db.get(RoomLiveStats, (room, when.date())).gift == expected
+        assert db.get(LiveSession, 41).gift == expected
+        bucket = db.get(LiveSession15mStats, (41, 0))
+        assert (bucket.gift, bucket.payer_count, bucket.blind_box_count, bucket.blind_box_profit) == (
+            expected, 2, 1, -10,
+        )
+        assert db.get(LiveSession15mStats, (41, 1)).gift == 0
+        assert db.get(RoomLiveStats, (room, when.date())).steel_coin_count == 1
+        assert db.get(RoomLiveStats, (other, when.date())).steel_coin_count == 1
+        assert db.query(SuperChatLog).filter_by(room_id=room).count() == 2
+    metrics = whale_metrics.get_live_whale_metrics(room, month_str(when))
+    assert metrics.total_revenue == amount + 11 + 4000
+    assert redis_metrics._client.smembers("vr:payer:bucket:41:0") == {"1", "2"}
+    cache = ApiCache(store)
+    cache.refresh_hot(discover=True)
+    store.ready()
+    report = json.loads(gzip.decompress(store.read(month_str(), "/gift/live_sessions", room)))
+    assert report["room_id"] == room and report["sessions"][0]["gift"] == float(expected)
+    cache.reader.close()
+
+
+def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(services, monkeypatch):
+    from conftest import _ORIG_INSPECT
+    from app import archive_service, metric_archive_retention, redis_metrics, whale_archive
+    from app.models.recovery import MetricArchiveReceipt
+    from app.repositories import payments, session_15m, tables
+    from app.redis_retention import ARCHIVED_DETAIL_SECONDS
+
+    _, engine, factory, _ = services
+    for module in (archive_service, payments, metric_archive_retention):
+        monkeypatch.setattr(module, "Session", factory)
+    for module in (archive_service, tables, whale_archive):
+        monkeypatch.setattr(module, "engine", engine)
+    for module in (archive_service, tables, session_15m):
+        monkeypatch.setattr(module, "inspect", _ORIG_INSPECT)
+    room, sid = 3_010_000_001, 97
+    first = datetime.datetime(2006, 1, 31, 23, 55)
+    after = datetime.datetime(2006, 2, 1, 0, 1)
+    archive_tables = ("live_session_200601", "live_session_15m_stats_200601", "room_live_stats_200602")
+    whale_keys = whale_metrics._keys(room, "200602")
+    whale_metrics._client.delete(*whale_keys[:-1])
+    whale_metrics._client.hdel(whale_keys[-1], whale_keys[2])
+    from app import DanmakuBucketTarget
+
+    target = DanmakuBucketTarget(sid, room, "200601", 0, first, first + datetime.timedelta(minutes=15))
+    with factory.begin() as db:
+        db.add(LiveSession(id=sid, room_id=room, start_time=first, month="200601",
+                           end_time=target.end_time + datetime.timedelta(minutes=3)))
+    try:
+        payments.persist_payment(payments.Payment.create(room, after, 1, "gift", 15, ("xm:initial",), target=target))
+        assert archive_service.archive_live_session("200601", session_ids=(sid,)) == 1
+        daily = f"vr:payer:day:{after:%Y%m%d}:{room}"
+        month_key = f"vr:payer:month:{after:%Y%m}:{room}"
+        session_key, bucket_key = f"vr:payer:session:{sid}", f"vr:payer:bucket:{sid}:0"
+        with factory() as db:
+            original = db.get(MetricArchiveReceipt, bucket_key).archived_at
+            assert db.get(MetricArchiveReceipt, daily).pending == 1
+        assert archive_service.archive_live_session("200601", session_ids=(sid,)) == 0
+
+        expire = redis_metrics.expire_archived
+        with monkeypatch.context() as outage:
+            def fail(*_):
+                raise redis.ConnectionError("archive acknowledgment lost")
+
+            outage.setattr(redis_metrics, "expire_archived", fail)
+            metric_archive_retention.refresh_retention()
+        with factory() as db:
+            assert db.get(MetricArchiveReceipt, bucket_key).archived_at == original
+            assert db.get(MetricArchiveReceipt, bucket_key).pending == 1
+        assert redis_metrics.expire_archived is expire
+        metric_archive_retention.refresh_retention()
+        for key in (daily, month_key, session_key, bucket_key):
+            assert redis_metrics._client.ttl(key) <= ARCHIVED_DETAIL_SECONDS
+            assert redis_metrics._client.ttl(key) > ARCHIVED_DETAIL_SECONDS - 60
+        before = redis_metrics._client.expiretime(daily)
+        metric_archive_retention.refresh_retention()
+        assert redis_metrics._client.expiretime(daily) == before
+
+        late = payments.Payment.create(room, after, 2, "gift", 1, ("xm:late",), target=target)
+        payments.persist_payment(late)
+        payments.persist_payment(late)
+        assert redis_metrics._client.ttl(bucket_key) == -1
+        metric_archive_retention.refresh_retention()
+        assert redis_metrics._client.scard(bucket_key) == 2
+        with engine.connect() as connection:
+            for table in archive_tables:
+                assert connection.scalar(text(f"SELECT gift FROM `{table}` WHERE room_id=:room"), {"room": room}) == Decimal("0.016")
+        new_target = DanmakuBucketTarget(
+            sid, room, "200601", 1, target.end_time, target.end_time + datetime.timedelta(minutes=15),
+        )
+        new_payment = payments.Payment.create(room, new_target.start_time, 2, "gift", 2,
+                                              ("xm:late-new-bucket",), target=new_target)
+        payments.persist_payment(new_payment)
+        new_bucket_key = f"vr:payer:bucket:{sid}:1"
+        with factory() as db:
+            receipt = db.get(MetricArchiveReceipt, new_bucket_key)
+            assert (receipt.kind, receipt.revision, receipt.pending) == ("payer", 1, 1)
+            assert db.execute(text(
+                "SELECT gift, payer_count FROM live_session_15m_stats_200601 "
+                "WHERE session_id=:sid AND bucket_index=1"
+            ), {"sid": sid}).one() == (Decimal("0.002"), 1)
+        assert redis_metrics._client.ttl(new_bucket_key) == -1
+        metric_archive_retention.refresh_retention()
+        assert ARCHIVED_DETAIL_SECONDS - 60 < redis_metrics._client.ttl(new_bucket_key) <= ARCHIVED_DETAIL_SECONDS
+        assert whale_archive.archive_whale_month("200602") == 1
+        before = whale_metrics._client.ttl(whale_metrics._keys(room, "200602")[2])
+        assert ARCHIVED_DETAIL_SECONDS - 60 < before <= ARCHIVED_DETAIL_SECONDS
+        assert whale_archive.archive_whale_month("200602") == 0
+    finally:
+        whale_metrics._client.delete(*whale_keys[:-1])
+        whale_metrics._client.hdel(whale_keys[-1], whale_keys[2])
+        with engine.begin() as db:
+            for table in archive_tables:
+                db.execute(text(f"DROP TABLE IF EXISTS `{table}`"))

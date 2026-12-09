@@ -31,7 +31,7 @@ def load_env_file(env_path: str | Path = DEFAULT_ENV_FILE) -> None:
         logger.exception(f"[env] 加载 .env 失败: {type(exc).__name__}", exc_info=False)
 
 
-def get_env_int(name: str, default: int, minimum: int = 1) -> int:
+def get_env_int(name: str, default: int, minimum: int | None = 1) -> int:
     """Read an integer setting, retaining the launcher's fallback behavior."""
     raw = os.getenv(name)
     if raw is None or raw == "":
@@ -41,7 +41,7 @@ def get_env_int(name: str, default: int, minimum: int = 1) -> int:
     except ValueError:
         logger.warning(f"[env] {name} 不是有效整数，使用默认值 {default}")
         return default
-    if value < minimum:
+    if minimum is not None and value < minimum:
         logger.warning(f"[env] {name} 超出允许范围，使用默认值 {default}")
         return default
     return value
@@ -104,6 +104,8 @@ _api_log_path = Path(os.getenv("API_LOG_PATH") or PROJECT_ROOT / "logs" / "api.l
 API_LOG_PATH = (
     _api_log_path if _api_log_path.is_absolute() else ENV_FILE_PATH.parent / _api_log_path
 )
+API_LOG_RETENTION_DAYS = get_env_int("API_LOG_RETENTION_DAYS", 30, minimum=None)
+API_LOG_COMPRESS = os.getenv("API_LOG_COMPRESS", "1").strip().lower() in ("1", "true")
 API_LOG_PROJECT_NAME = os.getenv("API_LOG_PROJECT_NAME", "VR_douchong").strip() or "VR_douchong"
 if any(char in API_LOG_PROJECT_NAME for char in ("/", "\\", "\x00")):
     raise ValueError("API_LOG_PROJECT_NAME must be a file name, not a path")

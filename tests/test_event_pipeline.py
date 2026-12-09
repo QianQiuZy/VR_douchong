@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app import bilibili_gateway, event_ingestion, monitoring_jobs, runtime_state
+from app import bilibili_gateway, event_ingestion, metrics_runtime, monitoring_jobs, runtime_state
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +13,7 @@ def isolated_event_state(monkeypatch):
     for name in ("CURRENT_SESSIONS", "LAST_STATUS", "DANMAKU_PENDING", "ROOM_UIDS"):
         monkeypatch.setattr(runtime_state, name, {})
     monkeypatch.setattr(runtime_state, "GUARD_FANS_QUEUE", asyncio.Queue())
+    monkeypatch.setattr(metrics_runtime, "_buckets", {})
 
 
 class _FailedResponse:
@@ -35,14 +36,11 @@ def test_handler_records_gift_guard_sc_notice_and_danmaku(monkeypatch):
     client = SimpleNamespace(room_id=301)
     runtime_state.CURRENT_SESSIONS[301] = 44
     runtime_state.LAST_STATUS[301] = 1
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", lambda *args, **kwargs: calls.append(("monthly", kwargs)))
-    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_id", lambda *args, **kwargs: calls.append(("session", kwargs)))
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion, "register_payer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.SuperChatLog, "log_sc", lambda *args, **kwargs: calls.append(("sc", kwargs)))
+    metrics_runtime.start_session(44, 301, datetime.datetime(2026, 4, 1))
+    monkeypatch.setattr(event_ingestion, "persist_payment", calls.append)
     handler = event_ingestion.MyHandler()
     handler.__getattribute__("_on_gift")(client, SimpleNamespace(coin_type="gold", total_price=1000, total_coin=1000, gift_name="gift", num=1, uname="u", uid=1))
-    handler.__getattribute__("_on_user_toast_v2")(client, SimpleNamespace(price=1000, num=1, guard_level=3, username="u", uid=1))
+    handler.__getattribute__("_on_user_toast_v2")(client, SimpleNamespace(price=1000, num=1, guard_level=3, username="u", uid=1, unit="月", start_time=None))
     handler.__getattribute__("_on_super_chat")(client, SimpleNamespace(price=30, uname="u", uid=1, message="sc", time=1_700_000_000))
     handler.__getattribute__("_on_common_notice_danmaku")(client, SimpleNamespace(content_segments=[SimpleNamespace(text="u"), SimpleNamespace(text="干杯之旅")], content_text="u 干杯之旅"))
     handler.__getattribute__("_on_danmaku")(
@@ -52,7 +50,12 @@ def test_handler_records_gift_guard_sc_notice_and_danmaku(monkeypatch):
     pending = runtime_state.DANMAKU_PENDING[301].monthly["202604"]
     assert pending.total == 1
     assert pending.normal == 1
-    assert [name for name, _ in calls] == ["monthly", "session", "monthly", "session", "monthly", "session", "sc", "monthly", "session"]
+    assert [(event.category, event.coins) for event in calls] == [
+        ("gift", 1000), ("guard", 1000), ("super_chat", 30000), ("gift", 10000),
+    ]
+    assert [event.target.session_id for event in calls] == [44] * 4
+    assert calls[2].sc_log == ("u", "sc")
+    assert calls[3].uid == 0
 
 
 def test_captain_purchase_is_recorded_once_across_paired_commands(monkeypatch):
@@ -60,25 +63,22 @@ def test_captain_purchase_is_recorded_once_across_paired_commands(monkeypatch):
     client = SimpleNamespace(room_id=room_id)
     runtime_state.CURRENT_SESSIONS[room_id] = 44
     calls = []
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", lambda *args, **kwargs: calls.append("monthly"))
-    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_id", lambda *args, **kwargs: calls.append("session"))
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", lambda *args, **kwargs: calls.append("daily"))
-    monkeypatch.setattr(event_ingestion, "register_payer", lambda *args, **kwargs: calls.append("payer"))
-    monkeypatch.setattr(event_ingestion, "record_payment", lambda *args, **kwargs: calls.append("15m"))
+    monkeypatch.setattr(event_ingestion, "persist_payment", calls.append)
     message = SimpleNamespace(
         price=1680,
         num=1,
         guard_level=3,
         username="edeN滸",
         uid=246954,
-        start_time=1_756_526_059,
+        start_time=1_756_526_059, unit="月", payflow_id="pf-1",
     )
 
     handler = event_ingestion.MyHandler()
     handler.__getattribute__("_on_buy_guard")(client, message)
     handler.__getattribute__("_on_user_toast_v2")(client, message)
 
-    assert calls == ["monthly", "session", "payer", "daily", "15m"]
+    event, = calls
+    assert (event.coins, event.uid, event.identities) == (1680, 246954, ("guard:pf-1",))
     runtime_state.CURRENT_SESSIONS.pop(room_id, None)
 
 
@@ -92,7 +92,8 @@ def test_captain_purchase_is_recorded_once_across_paired_commands(monkeypatch):
         (1, 12, 199999000, "月", 0, 199999000),
         (3, 1, 168000, "月", 1, 168000),
         (3, 1, 1900, "月", 0, 198000),
-        (3, 3, 200000, "*3天", 0, 600000),
+        (3, 3, 200000, "*3天", 0, 200000),
+        (3, 1, 168000, "月", 2, 168000),
     ],
 )
 def test_toast_guard_records_same_package_value_at_every_scope(
@@ -102,17 +103,13 @@ def test_toast_guard_records_same_package_value_at_every_scope(
     timestamp = 1794748269
     when = datetime.datetime(2026, 11, 15, 21, 11, 9)
     runtime_state.CURRENT_SESSIONS[room_id] = session_id
-    monthly, daily, session, bucket, whale, payer = (Mock(return_value=None) for _ in range(6))
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", monthly)
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", daily)
-    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_id", session)
-    monkeypatch.setattr(event_ingestion, "record_payment", bucket)
-    monkeypatch.setattr(event_ingestion, "record_whale_revenue", whale)
-    monkeypatch.setattr(event_ingestion, "register_payer", payer)
+    metrics_runtime.start_session(session_id, room_id, when)
+    capture = Mock()
+    monkeypatch.setattr(event_ingestion, "persist_payment", capture)
     payload = {
         "sender_uinfo": {"uid": uid, "base": {"name": "viewer"}},
         "guard_info": {"guard_level": level, "start_time": timestamp, "end_time": timestamp},
-        "pay_info": {"price": raw_price, "num": num, "unit": unit},
+        "pay_info": {"price": raw_price, "num": num, "unit": unit, "payflow_id": "test-payflow"},
         "gift_info": {"gift_id": 1},
         "option": {"source": source},
         "toast_msg": "",
@@ -121,50 +118,37 @@ def test_toast_guard_records_same_package_value_at_every_scope(
         SimpleNamespace(room_id=room_id), {"cmd": "USER_TOAST_MSG_V2", "data": payload},
     )
 
-    value = expected_coins / 1000
-    monthly.assert_called_once_with(room_id, "202611", guard=value)
-    daily.assert_called_once_with(
-        room_id, when.date(), gift=0.0, guard=value, super_chat=0.0, payer_count=None, steel_coin_delta=0,
+    capture.assert_called_once()
+    event = capture.call_args.args[0]
+    assert (event.category, event.coins, event.room_id, event.event_time) == (
+        "guard", expected_coins, room_id, when,
     )
-    session.assert_called_once_with(session_id, guard=value)
-    bucket.assert_called_once_with(session_id, when, payer_added=False, guard=value)
-    whale.assert_called_once_with(
-        room_id, "202611", uid, expected_coins, f"guard:{room_id}:{uid}:{timestamp}:{level}:{num}:{raw_price}", "guard",
-    )
-    payer.assert_called_once()
+    assert event.uid == (0 if raw_price == 1900 else uid)
+    assert event.identities == ("guard:test-payflow",)
+    assert (event.target.session_id, event.target.month, event.target.bucket_index) == (session_id, "202611", 0)
 
 
-def test_super_chat_recovers_open_session_before_runtime_bucket_write(monkeypatch):
+def test_super_chat_buffers_attribution_until_live_status_confirms(monkeypatch):
     client = SimpleNamespace(room_id=305)
-    runtime_state.CURRENT_SESSIONS.pop(305, None)
+    start = datetime.datetime(2026, 8, 30, 12, 0)
+    runtime_state.await_live_segment(305)
     calls = []
-    registration = SimpleNamespace(
-        session=SimpleNamespace(size=1),
-        monthly=SimpleNamespace(size=1),
-        daily=SimpleNamespace(size=1),
-        bucket=SimpleNamespace(added=True),
-        steel_coin=None,
-    )
-    monkeypatch.setattr(event_ingestion.LiveSession, "find_open_session", lambda room_id: (55, datetime.datetime(2026, 8, 30, 12, 0).astimezone().replace(tzinfo=None)))
-    monkeypatch.setattr(event_ingestion, "restore_session", lambda *args, **kwargs: calls.append(("start", args)))
-    monkeypatch.setattr(event_ingestion, "register_payer", lambda *args, **kwargs: registration)
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "set_payer_count", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_room_open", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.LiveSession, "set_payer_count", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion.SuperChatLog, "log_sc", lambda *args, **kwargs: None)
-    monkeypatch.setattr(event_ingestion, "record_payment", lambda *args, **kwargs: calls.append(("payment", args)))
+    monkeypatch.setattr(event_ingestion, "persist_payment", calls.append)
 
-    event_ingestion.MyHandler().__getattribute__("_on_super_chat")(
-        client,
-        SimpleNamespace(price=20, uid=9, uname="u", message="sc", start_time=None),
+    event_ingestion.MyHandler()._on_super_chat(
+        client, SimpleNamespace(price=20, uid=9, uname="u", message="sc", id=123,
+                                start_time=int(start.replace(tzinfo=runtime_state.SHANGHAI).timestamp())),
     )
+    runtime_state.CURRENT_SESSIONS[305] = 55
+    metrics_runtime.start_session(55, 305, start)
+    event_ingestion.release_ws_buffer(305, start, start)
 
-    assert runtime_state.CURRENT_SESSIONS[305] == 55
-    assert [name for name, _ in calls] == ["start", "payment"]
-    assert calls[1][1][0] == 55
-    runtime_state.CURRENT_SESSIONS.pop(305, None)
+    original, attached = calls
+    assert original.target is None
+    assert original.token == attached.token
+    assert attached.target.session_id == 55 and attached.target.bucket_index == 0
+    assert original.identities == ("sc:123",)
+    assert original.steel and original.sc_log == ("u", "sc")
 
 
 def test_handler_ignores_malformed_and_unknown_events():
@@ -173,6 +157,8 @@ def test_handler_ignores_malformed_and_unknown_events():
     handler.__getattribute__("_on_common_notice_danmaku")(client, SimpleNamespace(content_segments=[], content_text=""))
     handler.__getattribute__("_on_common_notice_danmaku")(client, SimpleNamespace(content_segments=[SimpleNamespace(text="u"), SimpleNamespace(text="unknown")], content_text="u unknown"))
     handler.__getattribute__("_on_danmaku")(SimpleNamespace(room_id=None), SimpleNamespace(is_mirror=False))
+    for command in ("COMMON_ANIMATION", "POPULARITY_RED_POCKET_V2_WINNER_LIST", "STOP_LIVE_ROOM_LIST"):
+        asyncio.run(handler.handle_async(client, {"cmd": command, "data": None}))
 
 
 def test_gateway_returns_false_for_failed_http_response(monkeypatch):
@@ -209,3 +195,49 @@ def test_danmaku_scheduler_propagates_cancellation_without_flushing(monkeypatch)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(monitoring_jobs.danmaku_flush_scheduler())
+
+
+def test_red_pocket_matches_room_and_lot_then_attributes_only_the_toast(monkeypatch):
+    events = []
+    when = datetime.datetime(2026, 12, 9, 15)
+    stamp = int(when.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
+    monkeypatch.setattr(event_ingestion, "persist_payment", events.append)
+    monkeypatch.setattr(event_ingestion, "now_local", lambda: when)
+    handler = event_ingestion.MyHandler()
+    rooms = [SimpleNamespace(room_id=room) for room in (301, 302)]
+
+    for client, payer in zip(rooms, (7, 8), strict=True):
+        handler.handle(client, {"cmd": "POPULARITY_RED_POCKET_V2_NEW", "data": {
+            "lot_id": 98, "rp_type": 2, "price": 9805, "start_time": stamp, "uid": payer,
+        }})
+        handler.handle(client, {"cmd": "POPULARITY_RED_POCKET_V2_WINNER_LIST", "data": {
+            "lot_id": 98, "winner_info": [[51, "viewer", 1, 1]],
+        }})
+    assert events == []
+    for client in rooms:
+        handler._on_user_toast_v2(client, SimpleNamespace(
+            price=1900, num=1, start_time=stamp, guard_level=3, unit="月",
+            username="viewer", uid=51, payflow_id="toast-paid", lot_id=98, source=2,
+        ))
+    assert [(e.room_id, e.uid, e.coins, e.identities) for e in events] == [
+        (301, 7, 198000, ("guard:toast-paid", "guard:award:98:51")),
+        (302, 8, 198000, ("guard:toast-paid", "guard:award:98:51")),
+    ]
+
+
+def test_notice_order_ids_override_names_and_ambiguous_names_remain_unattributed(monkeypatch):
+    paid = []
+    monkeypatch.setattr(event_ingestion, "persist_payment", paid.append)
+    handler = event_ingestion.MyHandler()
+    client = SimpleNamespace(room_id=301)
+    for uid, order in ((7, "first"), (8, "second")):
+        handler.handle(client, {"cmd": "COMMON_ANIMATION", "data": {
+            "uid": uid, "uname": "same", "gift_id": 34527, "order_id": order,
+        }})
+    for order in ("second", ""):
+        handler.handle(client, {"cmd": "COMMON_NOTICE_DANMAKU", "data": {
+            "order_id": order, "content_segments": [{"text": "same"}, {"text": "干杯之旅"}],
+        }})
+    assert [(event.uid, event.identities, event.coins) for event in paid] == [
+        (8, ("notice:second",), 10000), (0, (), 10000),
+    ]

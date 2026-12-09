@@ -2,11 +2,12 @@ import logging
 import random
 import time
 
-from sqlalchemy import func
+from sqlalchemy import case, func, or_
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from .. import DanmakuCounts
+from ..data_types import money
 from ..database import Session
 from .danmaku import claim_replay, upsert_fields
 from .history import notify_history_change
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 def add_room_stats_amounts(model, room_id: int, month: str, gift: float = 0.0, guard: float = 0.0, super_chat: float = 0.0) -> None:
+    gift, guard, super_chat = map(money, (gift, guard, super_chat))
     if not gift and not guard and not super_chat:
         return
     for attempt in range(1, 7):
@@ -84,7 +86,18 @@ def add_danmaku_counts(model, room_id: int, month: str, counts: DanmakuCounts) -
         values, updates = upsert_fields(model, counts)
         if counts.audience is not None:
             values["danmaku_status"] = "collecting"
-            updates.append(("danmaku_status", "collecting"))
+            complete = func.coalesce(model.danmaku_count, 0) + counts.total == counts.audience.total
+            archived = model.danmaku_status.in_(("archived", "partial"))
+            count_index = next(i for i, (name, _) in enumerate(updates) if name == "danmaku_user_count")
+            name, replacement = updates[count_index]
+            updates[count_index] = (name, case(
+                (archived & ~complete, model.danmaku_user_count), else_=replacement,
+            ))
+            # It relies on the total before the additive assignment below.
+            updates.insert(1, ("danmaku_status", case(
+                (or_(~archived, complete, model.danmaku_status.is_(None)), "collecting"),
+                else_=model.danmaku_status,
+            )))
         stmt = insert(model).values(
             room_id=room_id, month=month, gift=0.0, guard=0.0, super_chat=0.0,
             payer_count=0, **values,

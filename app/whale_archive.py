@@ -9,13 +9,13 @@ import redis
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import payment_writer, whale_metrics
 from .database import engine
 from .repositories.history import notify_history_change
 from .repositories.tables import month_str, normalize_month_code
 from .whale_metrics import (
     WHALE_TOTALS_PREFIX,
     WhaleMetrics,
-    _client,
     begin_whale_archive,
     finish_whale_archive,
     get_live_whale_metrics,
@@ -41,8 +41,8 @@ def _months_and_rooms(target_month: str | None, current_month: str) -> dict[str,
         else f"{WHALE_TOTALS_PREFIX}:*:*"
     )
     grouped: dict[str, list[int]] = {}
-    for raw_key in _client.scan_iter(match=pattern):
-        parsed = _room_month_from_total_key(str(raw_key))
+    for raw_key in whale_metrics._client.scan_iter(match=pattern):
+        parsed = _room_month_from_total_key(raw_key.decode() if isinstance(raw_key, bytes) else raw_key)
         if parsed is None:
             continue
         month, room_id = parsed
@@ -52,8 +52,16 @@ def _months_and_rooms(target_month: str | None, current_month: str) -> dict[str,
     return grouped
 
 
-def _persist_metrics(room_id: int, month: str, metrics: WhaleMetrics) -> None:
+def _persist_metrics(room_id: int, month: str, metrics: WhaleMetrics) -> int:
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
     with engine.begin() as connection:
+        previous = connection.execute(text(
+            "SELECT whale_total_revenue, whale_calculated_at FROM room_stats_monthly "
+            "WHERE room_id=:room AND month=:month AND whale_status='archived' FOR UPDATE"
+        ), {"room": room_id, "month": month}).first()
+        # Missing legacy detail and extremely late events cannot replace complete history.
+        if previous and previous[1] and int(previous[0]) >= metrics.total_revenue:
+            return int(previous[1].replace(tzinfo=datetime.timezone.utc).timestamp())
         connection.execute(
             text(
                 "INSERT INTO room_stats_monthly "
@@ -90,11 +98,12 @@ def _persist_metrics(room_id: int, month: str, metrics: WhaleMetrics) -> None:
                 "attributed_revenue": metrics.attributed_revenue,
                 "unattributed_revenue": metrics.unattributed_revenue,
                 "payer_count": metrics.payer_count,
-                "calculated_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+                "calculated_at": now,
             },
         )
 
     notify_history_change(month)
+    return int(now.replace(tzinfo=datetime.timezone.utc).timestamp())
 
 
 def archive_whale_month(target_month: str | None = None) -> int:
@@ -112,13 +121,17 @@ def archive_whale_month(target_month: str | None = None) -> int:
     archived = 0
     for month, room_ids in sorted(grouped.items()):
         for room_id in sorted(set(room_ids)):
-            begin_whale_archive(room_id, month)
+            writer = payment_writer.writer
+            if writer is not None and writer.pending.get(room_id):
+                continue
+            if not begin_whale_archive(room_id, month):
+                continue
             metrics = get_live_whale_metrics(room_id, month)
             if metrics is None:
                 continue
             try:
-                _persist_metrics(room_id, month, metrics)
-                if finish_whale_archive(room_id, month):
+                archived_at = _persist_metrics(room_id, month, metrics)
+                if finish_whale_archive(room_id, month, archived_at):
                     archived += 1
             except SQLAlchemyError as exc:
                 logger.error("[WhaleArchive] 归档失败 room_id=%s month=%s: %s", room_id, month, exc)

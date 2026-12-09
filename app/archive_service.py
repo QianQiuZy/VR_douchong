@@ -22,6 +22,7 @@ from .danmaku_metrics import COLUMNS
 from .database import Session, engine, ensure_nullable_daily_attention
 from .repositories.history import notify_history_change
 from .repositories.live_stats import move_daily_stats
+from .repositories.metric_archive import remember_month_payers, remember_sessions
 from .repositories.super_chat import SC_COLUMNS, SC_SAME_ROW
 from .repositories.tables import (
     ensure_attention_archive_table,
@@ -150,11 +151,13 @@ def archive_super_chat_log(target_month: str | None = None) -> int:
 
 def closed_session_ids(end_time_before: datetime.datetime) -> tuple[int, ...]:
     from .metrics_runtime import pending_payment_rooms
+    from .payment_writer import writer
 
     with Session() as session:
         query = "SELECT id FROM live_session WHERE month < :current_month AND end_time < :cutoff"
         params = {"current_month": month_str(), "cutoff": end_time_before}
-        blocked = tuple(runtime_state.DANMAKU_RECOVERY_ROOMS | pending_payment_rooms())
+        blocked = tuple(runtime_state.DANMAKU_RECOVERY_ROOMS | pending_payment_rooms()
+                        | (set(writer.pending.copy()) if writer else set()))
         if blocked:
             statement = text(query + " AND room_id NOT IN :rooms").bindparams(bindparam("rooms", expanding=True))
             params["rooms"] = blocked
@@ -293,6 +296,10 @@ def archive_live_session(
                     ),
                     params,
                 )
+                if "payer_count" in columns:
+                    remember_sessions(conn, month_code, parent_ids, has_buckets=(
+                        has_child_table and inspect(conn).has_table(f"live_session_15m_stats_{month_code}")
+                    ))
                 moved_total += int(count or 0)
             notify_history_change(month_code)
             logger.info(f"[LiveSession] 已归档 {month_code}，记录数 ~{count}")
@@ -508,6 +515,8 @@ def archive_room_live_stats(target_month: str | None = None) -> int:
         try:
             with engine.begin() as conn:
                 moved = move_daily_stats(conn, table_name, start_date, end_date)
+                if moved:
+                    remember_month_payers(conn, table_name, month_code, start_date, end_date)
             if moved:
                 moved_total += moved
                 notify_history_change(month_code)

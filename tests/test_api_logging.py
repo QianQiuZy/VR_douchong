@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import io
 import json
 import logging
+import os
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -81,7 +83,7 @@ def test_api_routing_is_idempotent_and_context_does_not_leak(routed_logs):
     assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+08:00", api)
 
 
-def test_real_50_mib_boundary_rotates_existing_file_without_deleting_history(tmp_path):
+def test_real_50_mib_boundary_rotates_to_gzip(tmp_path):
     path = tmp_path / "api.log"
     with path.open("wb") as stream:
         stream.write(b"old-log\n")
@@ -91,12 +93,12 @@ def test_real_50_mib_boundary_rotates_existing_file_without_deleting_history(tmp
         handler.handle(logging.makeLogRecord({"msg": "new-log"}))
     finally:
         handler.close()
-    archives = list((tmp_path / "api-history_logs").glob("*.log"))
+    archives = list((tmp_path / "api-history_logs").glob("*.log.gz"))
     assert len(archives) == 1
-    assert re.fullmatch(r"VR_douchong_\d{4}-\d{2}-\d{2}_\d{6}_log\.log", archives[0].name)
-    assert archives[0].stat().st_size == API_LOG_MAX_BYTES - 1
-    with archives[0].open("rb") as stream:
+    assert re.fullmatch(r"VR_douchong_\d{4}-\d{2}-\d{2}_\d{6}_log\.log\.gz", archives[0].name)
+    with gzip.open(archives[0], "rb") as stream:
         assert stream.read(8) == b"old-log\n"
+        assert stream.seek(0, 2) == API_LOG_MAX_BYTES - 1
     assert path.read_text(encoding="utf-8") == "new-log\n"
 
 
@@ -115,12 +117,32 @@ def test_utf8_rotation_and_same_second_archives_preserve_every_record(tmp_path, 
             handler.handle(logging.makeLogRecord({"msg": message}))
     finally:
         handler.close()
-    archives = sorted((tmp_path / "api-history_logs").glob("*.log"))
+    archives = sorted((tmp_path / "api-history_logs").glob("*.log.gz"))
     assert len(archives) == 4
-    assert (archives[0].parent / "VR_douchong_2026-10-09_194002_log.log").is_file()
-    files = [*archives, path]
-    assert all(file.stat().st_size < 20 for file in files)
-    assert sorted(line for file in files for line in file.read_text().splitlines()) == messages
+    assert (archives[0].parent / "VR_douchong_2026-10-09_194002_log.log.gz").is_file()
+    contents = [gzip.decompress(file.read_bytes()).decode() for file in archives] + [path.read_text()]
+    assert all(len(body.encode()) < 20 for body in contents)
+    assert sorted(line for body in contents for line in body.splitlines()) == messages
+
+
+@pytest.mark.parametrize("retention_days", [0, -1, 30])
+def test_rotation_retention_can_be_disabled(tmp_path, retention_days):
+    path = tmp_path / "api.log"
+    path.write_text("rotated\n", encoding="utf-8")
+    handler = ApiLogHandler(path, "VR_douchong", max_bytes=10, retention_days=retention_days)
+    history = tmp_path / "api-history_logs"
+    old = history / "VR_douchong_2000-01-01_000000_log.log"
+    previous = (datetime.now().astimezone() - timedelta(days=60)).timestamp()
+    old.write_text("old\n", encoding="utf-8")
+    os.utime(old, (previous, previous))
+    try:
+        handler.handle(logging.makeLogRecord({"msg": "active"}))
+    finally:
+        handler.close()
+    assert old.exists() == (retention_days <= 0)
+    archive, = history.glob("*.log.gz")
+    assert gzip.decompress(archive.read_bytes()) == b"rotated\n"
+    assert path.read_text(encoding="utf-8") == "active\n"
 
 
 @pytest.mark.parametrize("status", [200, 400, 429, 503])

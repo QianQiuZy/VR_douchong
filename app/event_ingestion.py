@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -17,28 +17,23 @@ from . import (
     PendingDanmaku,
     blivedm,
     config,
+    payment_writer,
     room_lock_events,
     runtime_state,
+    ws_metric_sampling,
 )
 from .metrics_runtime import (
-    current_bucket_index,
     danmaku_bucket_target,
     queue_opening_payments,
-    record_payment,
     restore_session,
 )
 from .blivedm.models.web import PopularityRedPocketV2NewMessage
-from .models import (
-    LiveSession,
-    RoomBlindBoxMonthly,
-    RoomLiveStats,
-    RoomStatsMonthly,
-    SuperChatLog,
-)
-from .redis_metrics import register_payer
+from .data_types import money, valid_room_id
+from .models import LiveSession
+from .payment_attribution import Animation, attribution, upstream_id
+from .repositories.payments import Payment, persist_payment
 from .repositories.entries import save_entries
 from .runtime_state import SHANGHAI
-from .whale_metrics import record_whale_revenue
 from .ws_event_buffer import FUTURE_TOLERANCE, BucketPayments
 
 logger = logging.getLogger(__name__)
@@ -225,6 +220,8 @@ class RedPocketMonitor:
 red_pocket_monitor = RedPocketMonitor()
 
 
+COMMON_NOTICE_GIFT_IDS = {"干杯之旅": 34527}
+
 COMMON_NOTICE_GIFT_COIN_MAP = {
     "干杯之旅": 10000,
     "启航之旅": 100000,
@@ -287,6 +284,7 @@ def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.date
         return False
     latest = now + FUTURE_TOLERANCE
     payments = {}
+    attachments = []
     pending = runtime_state.DANMAKU_PENDING.get(room_id)
     has_danmaku = False
     for _, event_time, metrics, uid in window.events:
@@ -298,6 +296,8 @@ def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.date
                 runtime_state.DANMAKU_PENDING[room_id] = pending = PendingDanmaku()
             pending.add(event_time, metrics, target, uid)
             has_danmaku = True
+        elif isinstance(metrics, Payment):
+            attachments.append(replace(metrics, target=target))
         else:
             if target not in payments:
                 payments[target] = BucketPayments(event_time)
@@ -306,17 +306,97 @@ def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.date
             group.last_event = max(group.last_event, event_time)
             if uid > 0:
                 group.uids.add(uid)
+    if attachments:
+        if payment_writer.writer is None:
+            for event in attachments:
+                persist_payment(event)
+        else:
+            payment_writer.writer.submit_later(attachments)
     if payments:
         queue_opening_payments(session_id, payments)
     return has_danmaku
 
 
 class MyHandler(blivedm.BaseHandler):
+    _batch: list[Payment] | None = None
+
+    async def handle_async(self, client, command) -> None:
+        self._batch = []
+        try:
+            self.handle(client, command)
+        except Exception as exc:
+            logger.warning("[WS] 事件处理失败 room_id=%s error_type=%s", client.room_id, type(exc).__name__)
+        finally:
+            events = self._batch
+            self._batch = None
+        if events and payment_writer.writer is not None:
+            await payment_writer.writer.submit(events)
+
     def _on_red_pocket_v2_new(self, client, message: PopularityRedPocketV2NewMessage) -> None:
         red_pocket_monitor.receive(client, message)
+        if message.pocket_type == "guard" and message.guard_num is not None:
+            payer = message.uid
+            if not payer and isinstance(message.sender_info, dict):
+                payer = message.sender_info.get("uid")
+            if valid_room_id(payer):
+                at = _timestamp_to_datetime(message.start_time)
+                if at is not None:
+                    attribution.pockets[client.room_id].append((at, str(message.lot_id), payer))
+
+    def _on_red_pocket_winners(self, client, command) -> None:
+        data = command.get("data")
+        if not isinstance(data, dict):
+            return
+        lot = upstream_id(data.get("lot_id"))
+        winners = data.get("winner_info", data.get("winner_list", ()))
+        if lot and isinstance(winners, (list, tuple)):
+            identities = (row.get("uid") if isinstance(row, dict) else
+                          row[0] if isinstance(row, (list, tuple)) and row else None for row in winners)
+            uids = {uid for uid in identities if valid_room_id(uid)}
+            if uids:
+                attribution.winners[client.room_id].append((now_local(), lot, uids))
+
+    def _on_common_animation(self, client, command) -> None:
+        data = command.get("data")
+        if not isinstance(data, dict):
+            return
+        order = upstream_id(data.get("order_id"))
+        uid = data.get("uid")
+        gift_id = data.get("gift_id")
+        if order and valid_room_id(uid) and type(gift_id) is int and gift_id > 0:
+            attribution.animations[client.room_id].append(
+                Animation(now_local(), order, uid, str(data.get("uname") or data.get("username") or ""), gift_id)
+            )
+
+    def _on_online_rank_count(self, client, command) -> None:
+        data = command.get("data", {})
+        if isinstance(data, dict):
+            ws_metric_sampling.pushed(client.room_id, "concurrency", data.get("online_count", data.get("count")))
+
+    def _on_realtime_room_metrics(self, client, command) -> None:
+        data = command.get("data", {})
+        if isinstance(data, dict):
+            ws_metric_sampling.pushed(client.room_id, "fans", data.get("fans_club"))
+
+    def _on_live_signal(self, client, command) -> None:
+        cmd = command.get("cmd")
+        if cmd == "STOP_LIVE_ROOM_LIST":
+            data = command.get("data", {})
+            rooms = data.get("room_id_list") if isinstance(data, dict) else None
+            if not isinstance(rooms, (tuple, list)) or client.room_id not in rooms:
+                return
+        ws_metric_sampling.pushed(client.room_id, "status", int(cmd == "LIVE"))
 
     _CMD_CALLBACK_DICT: ClassVar[dict] = {
         **blivedm.BaseHandler._CMD_CALLBACK_DICT,
+        "POPULARITY_RED_POCKET_WINNER_LIST": _on_red_pocket_winners,
+        "POPULARITY_RED_POCKET_V2_WINNER_LIST": _on_red_pocket_winners,
+        "COMMON_ANIMATION": _on_common_animation,
+        "ONLINE_RANK_COUNT": _on_online_rank_count,
+        "ROOM_REAL_TIME_MESSAGE_UPDATE": _on_realtime_room_metrics,
+        "LIVE": _on_live_signal,
+        "PREPARING": _on_live_signal,
+        "STOP_LIVE_ROOM_LIST": _on_live_signal,
         "ROOM_LOCK": room_lock_events.handle_room_lock,
         "CUT_OFF": room_lock_events.handle_cut_off,
         "WARNING": room_lock_events.handle_warning,
@@ -344,138 +424,64 @@ class MyHandler(blivedm.BaseHandler):
         runtime_state.CURRENT_SESSIONS[room_id] = resolved_id
         return resolved_id
 
-    def _record_payment_metrics(
-        self,
-        client,
-        session_id: int | None,
-        uid: int,
-        event_time: datetime.datetime,
-        gift: float = 0.0,
-        guard: float = 0.0,
-        super_chat: float = 0.0,
-        steel_coin: bool = False,
-    ) -> bool:
-        registration = None
-        if int(uid or 0) > 0:
-            registration = register_payer(
-                client.room_id,
-                session_id,
-                current_bucket_index(session_id, event_time),
-                int(uid),
-                event_time.date(),
-                event_time.strftime("%Y%m"),
-                steel_coin=steel_coin,
-            )
-        if registration is not None and registration.session is not None and registration.session.size is not None:
-            LiveSession.set_payer_count(session_id, registration.session.size)
-        if registration is not None and registration.monthly.size is not None:
-            RoomStatsMonthly.set_payer_count(
-                client.room_id,
-                event_time.strftime("%Y%m"),
-                registration.monthly.size,
-            )
-        steel_delta = int(
-            registration is not None
-            and registration.steel_coin is not None
-            and registration.steel_coin.added
-        )
-        RoomLiveStats.add_metrics(
-            client.room_id,
-            event_time.date(),
-            gift=gift,
-            guard=guard,
-            super_chat=super_chat,
-            payer_count=registration.daily.size if registration is not None else None,
-            steel_coin_delta=steel_delta,
-        )
-        return bool(registration is not None and registration.bucket is not None and registration.bucket.added)
+    def _event_target(self, room, event_time):
+        session_id = runtime_state.event_session(room)
+        if session_id is None or room in runtime_state.WS_EVENT_BUFFERS:
+            return None
+        target = danmaku_bucket_target(session_id, event_time)
+        return target if target is None or event_time >= target.start_time else None
 
-    def _record_payment(self, client, event_time, uid, category, value, coins, event_key, *, steel_coin=False):
-        room_id = client.room_id
-        amounts = {category: value}
-        window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
-        if window is not None:
-            window.add(room_id, event_time, amounts, int(uid or 0))
-        month = event_time.strftime("%Y%m")
-        record_whale_revenue(room_id, month, int(uid or 0), coins, event_key, category)
-        RoomStatsMonthly.add_amounts(room_id, month, **amounts)
-        if window is not None:
-            self._record_payment_metrics(client, None, uid, event_time, steel_coin=steel_coin, **amounts)
-            return amounts
-
-        session_id = runtime_state.event_session(room_id)
-        if session_id:
-            LiveSession.add_values_by_id(session_id, **amounts)
-        elif room_id not in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-            LiveSession.add_values_by_room_open(room_id, **amounts)
-        session_id = self._resolve_session(client, session_id, event_time)
-        added = self._record_payment_metrics(client, session_id, uid, event_time, steel_coin=steel_coin, **amounts)
-        active = runtime_state.event_session(room_id)
-        if active:
-            record_payment(active, event_time, payer_added=added, **amounts)
-        return None
-
-    def _record_blind_box(
-        self,
-        client,
-        num: int,
-        total_price: int,
-        total_coin: int | None,
-        event_time: datetime.datetime,
-        buffered: dict | None = None,
-    ) -> None:
-        if num <= 0:
+    def _record_payment(self, client, event_time, uid, category, coins, identities=(),
+                        *, captured_owner=None, **fields):
+        room = client.room_id
+        if not valid_room_id(room):
             return
-        dependencies = _configured_dependencies()
-        if total_coin is None:
-            logger.warning("[%s] 盲盒成本未知，仅累计数量，不累计盈亏", client.room_id)
-            profit = 0
+        window = runtime_state.WS_EVENT_BUFFERS.get(room)
+        target = self._event_target(room, event_time)
+        if captured_owner is not None:
+            original_window, target_at_receive = captured_owner
+            if original_window is not window and target is not None:
+                # The original opening window may just have been assigned.
+                target = target if original_window and window is None else target_at_receive
+            else:
+                target = target_at_receive or target
+            if original_window is not window:
+                window = None
+        event = Payment.create(room, event_time, int(uid or 0), category, int(coins),
+                               identities, target=target, **fields)
+        if window is not None and target is None:
+            window.add(room, event_time, event, event.uid)
+        if self._batch is not None and payment_writer.writer is not None:
+            self._batch.append(event)
+        elif payment_writer.writer is not None:
+            payment_writer.writer.submit_later([event])
         else:
-            profit = dependencies.profit_to_tenths(total_price, total_coin)
-        RoomBlindBoxMonthly.add_amounts(client.room_id, event_time.strftime("%Y%m"), count=num, profit=profit)
-        if buffered is not None:
-            # Share one window slot with the gift that contained this blind box.
-            buffered.update(blind_box_count=num, blind_box_profit=profit)
-            return
-        session_id = runtime_state.event_session(client.room_id)
-        if session_id:
-            LiveSession.add_values_by_id(session_id, blind_box_count=num, blind_box_profit=profit)
-        elif client.room_id not in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-            LiveSession.add_values_by_room_open(client.room_id, blind_box_count=num, blind_box_profit=profit)
-        active_session_id = runtime_state.event_session(client.room_id)
-        if active_session_id:
-            record_payment(
-                active_session_id,
-                event_time,
-                blind_box_count=num,
-                blind_box_profit=profit,
-            )
+            persist_payment(event)
 
     def _record_gift(
-        self,
-        client,
-        gift_name: str,
-        num: int,
-        total_coin: int,
-        uname: str = "",
-        uid: int = 0,
-        trigger_cookie_alert: bool = False,
-        event_time: datetime.datetime | None = None,
-        event_key: str | None = None,
-    ) -> dict | None:
-        dependencies = _configured_dependencies()
-        value = total_coin / 1000
+        self, client, gift_name, num, total_coin, uname="", uid=0, trigger_cookie_alert=False,
+        event_time=None, identities=(), *, blind_count=0, blind_profit=0, captured_owner=None,
+    ) -> None:
         event_time = event_time or now_local()
-        resolved_event_key = event_key or (
-            f"gift:{client.room_id}:{uid}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}:"
-            f"{gift_name}:{num}:{total_coin}"
-        )
-        buffered = self._record_payment(client, event_time, uid, "gift", value, int(total_coin), resolved_event_key)
-        log_message = f"[{client.room_id}] {uname} uid{uid} 赠送 {gift_name}×{num} ({value:.2f})"
+        self._record_payment(client, event_time, uid, "gift", total_coin, identities,
+                             blind_count=blind_count, blind_profit=blind_profit,
+                             captured_owner=captured_owner)
+        log_message = f"[{client.room_id}] {uname} uid{uid} 赠送 {gift_name}×{num} ({total_coin / 1000:.2f})"
         logger.info(log_message)
         if trigger_cookie_alert and uid == 0:
-            dependencies.send_cookie_invalid_email(log_message)
-        return buffered
+            _configured_dependencies().send_cookie_invalid_email(log_message)
+
+    def _wait_for_attribution(self, write):
+        writer = payment_writer.writer
+        if writer is None:
+            write()
+            return
+
+        async def deferred():
+            await asyncio.sleep(3)
+            write()
+
+        writer.track(deferred())
 
     @staticmethod
     def _parse_common_notice_gift(message) -> tuple[str, str]:
@@ -513,7 +519,7 @@ class MyHandler(blivedm.BaseHandler):
                 return
             session_id = runtime_state.event_session(room_id)
             target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
-            if target is None:
+            if target is None and payment_writer.writer is None:
                 session_id = self._resolve_session(client, None, event_time)
                 target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
             pending = runtime_state.DANMAKU_PENDING.setdefault(room_id, PendingDanmaku())
@@ -539,30 +545,22 @@ class MyHandler(blivedm.BaseHandler):
             if value <= 0 and not (value == 0 and cost is not None and cost > 0):
                 return
             event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or now_local()
-            buffered = self._record_gift(
-                client,
-                message.gift_name,
-                message.num,
-                value,
-                message.uname,
-                message.uid,
-                True,
-                event_time,
-                event_key=(
-                    f"gift:{getattr(message, 'tid', '') or getattr(message, 'rnd', '')}"
-                    if getattr(message, "tid", "") or getattr(message, "rnd", "")
-                    else None
-                ),
+            gift_id = int(getattr(message, "gift_id", 0) or 0)
+            item = int(getattr(message, "pack_occurrence", 0))
+            identities = tuple(
+                f"gift:{identity}:{gift_id}:{item}" for field in ("tid", "rnd")
+                if (identity := upstream_id(getattr(message, field, "")))
             )
+            count, profit = 0, 0
             if is_blind_box:
-                self._record_blind_box(
-                    client,
-                    int(message.num or 0),
-                    int(value),
-                    cost,
-                    event_time,
-                    buffered,
-                )
+                count = int(message.num or 0)
+                if cost is not None:
+                    profit = _configured_dependencies().profit_to_tenths(value, cost)
+                else:
+                    logger.warning("[%s] 盲盒成本未知，仅累计数量，不累计盈亏", client.room_id)
+            self._record_gift(client, message.gift_name, message.num, value, message.uname,
+                              message.uid, True, event_time, identities,
+                              blind_count=count, blind_profit=profit)
         except Exception as exc:
             logger.exception("处理礼物记录时出错: %s", type(exc).__name__, exc_info=False)
 
@@ -577,82 +575,60 @@ class MyHandler(blivedm.BaseHandler):
                 logger.info("[%s] COMMON_NOTICE_DANMAKU 未匹配礼物价格: %s", client.room_id, gift_name)
                 return
             event_time = now_local()
-            self._record_gift(
-                client,
-                gift_name,
-                1,
-                coin_value,
-                sender,
-                event_time=event_time,
-                event_key=f"common_notice:{client.room_id}:{sender}:{gift_name}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}",
-            )
+            order_id = upstream_id(getattr(message, "order_id", ""))
+            gift_id = COMMON_NOTICE_GIFT_IDS.get(gift_name, 0)
+            owner = (runtime_state.WS_EVENT_BUFFERS.get(client.room_id), self._event_target(client.room_id, event_time))
+
+            def write():
+                order, uid = attribution.notice(client.room_id, event_time, order_id, sender, gift_id)
+                self._record_gift(client, gift_name, 1, coin_value, sender, uid,
+                                  event_time=event_time, identities=(f"notice:{order}",) if order else (),
+                                  captured_owner=owner)
+
+            if not order_id and not gift_id:
+                write()
+            else:
+                # Wait for both sides of the short join before deciding it is unique.
+                self._wait_for_attribution(write)
         except Exception as exc:
             logger.exception("处理 COMMON_NOTICE_DANMAKU 礼物记录时出错: %s", type(exc).__name__, exc_info=False)
 
-    def _record_guard(
-        self,
-        client,
-        username: str,
-        uid: int,
-        guard_level: int,
-        num: int,
-        raw_price: int,
-        start_time: float | str | None,
-        event_key: str | None = None,
-        *,
-        unit: str,
-    ) -> None:
-        room_id = client.room_id
-        if room_id is None:
-            return
-        raw_price, num = int(raw_price), int(num)
-        is_red_pack = raw_price == 1900
-        if is_red_pack:
-            total_coins = 198000
-        elif unit == "月" and num in (3, 6, 12):
-            standard_price = GUARD_PACKAGE_PRICES.get(int(guard_level), {}).get(num)
-            total_coins = (
-                standard_price
-                if standard_price is not None and 2 * raw_price > standard_price
-                else raw_price
-            )
-        else:
-            total_coins = raw_price * num
-        value = total_coins / 1000
-        event_time = _timestamp_to_datetime(start_time) or now_local()
-        resolved_event_key = event_key or (
-            f"guard:{room_id}:{uid}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}:"
-            f"{guard_level}:{num}:{raw_price}"
-        )
-        self._record_payment(client, event_time, uid, "guard", value, total_coins, resolved_event_key)
-        logger.info(
-            "[%s] %s %s 上舰 lvl=%s num=%s 修正后=%.1f RMB %s",
-            room_id,
-            username,
-            uid,
-            guard_level,
-            num,
-            value,
-            "(红包上舰)" if is_red_pack else "",
-        )
-
     def _on_user_toast_v2(self, client, message) -> None:
         try:
-            self._record_guard(
-                client,
-                getattr(message, "username", ""),
-                getattr(message, "uid", 0),
-                getattr(message, "guard_level", 0),
-                getattr(message, "num", 0),
-                getattr(message, "price", 0),
-                getattr(message, "start_time", None),
-                event_key=(
-                    f"guard:{client.room_id}:{getattr(message, 'uid', 0)}:"
-                    f"{getattr(message, 'start_time', 0)}:{getattr(message, 'guard_level', 0)}:"
-                    f"{getattr(message, 'num', 0)}:{getattr(message, 'price', 0)}"
-                ),
-                unit=getattr(message, "unit", ""),
-            )
+            raw_price = int(message.price)
+            num = int(message.num)
+            if raw_price <= 0 or num <= 0:
+                return
+            red = raw_price == 1900
+            unit = getattr(message, "unit", "月")
+            level = int(message.guard_level)
+            if red:
+                total_coins = 198000
+            elif unit == "月" and num in (3, 6, 12):
+                standard = GUARD_PACKAGE_PRICES.get(level, {}).get(num)
+                total_coins = standard if standard is not None and 2 * raw_price > standard else raw_price
+            else:
+                total_coins = raw_price if unit != "月" else raw_price * num
+            event_time = _timestamp_to_datetime(getattr(message, "start_time", None)) or now_local()
+            identity = upstream_id(getattr(message, "payflow_id", ""))
+            winner = int(message.uid or 0)
+            owner = (runtime_state.WS_EVENT_BUFFERS.get(client.room_id), self._event_target(client.room_id, event_time))
+
+            def write():
+                uid, award = (winner, "")
+                if red:
+                    uid, award = attribution.red_guard(
+                        client.room_id, winner, upstream_id(getattr(message, "lot_id", 0)), event_time,
+                    )
+                identities = tuple(key for key in (f"guard:{identity}" if identity else "", award) if key)
+                self._record_payment(client, event_time, uid, "guard", total_coins, identities, captured_owner=owner)
+
+            if red:
+                self._wait_for_attribution(write)
+            else:
+                write()
+            logger.info("[%s] %s 上舰 lvl=%s num=%s 修正后=%.3f RMB", client.room_id,
+                        message.username, level, num, total_coins / 1000)
         except Exception as exc:
             logger.exception("处理舰长记录时出错: %s", type(exc).__name__, exc_info=False)
 
@@ -661,7 +637,7 @@ class MyHandler(blivedm.BaseHandler):
             room_id = client.room_id
             if room_id is None:
                 return
-            value = message.price
+            value = money(message.price)
             event_time = _timestamp_to_datetime(getattr(message, "start_time", None))
             if event_time is None:
                 event_time = _timestamp_to_datetime(getattr(message, "timestamp", None))
@@ -671,16 +647,12 @@ class MyHandler(blivedm.BaseHandler):
             user_info = getattr(message, "user_info", None)
             uname = getattr(message, "uname", "") or (user_info.get("uname", "") if isinstance(user_info, dict) else "")
             uid = getattr(message, "uid", 0) or (user_info.get("uid", 0) if isinstance(user_info, dict) else 0)
-            message_id = getattr(message, "id", 0)
-            event_key = (
-                f"sc:{room_id}:{message_id}"
-                if message_id
-                else f"sc:{room_id}:{uid}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}:{value}:{getattr(message, 'message', '')}"
-            )
-            self._record_payment(
-                client, event_time, uid, "super_chat", value, int(value) * 1000, event_key, steel_coin=value < 30,
-            )
-            SuperChatLog.log_sc(room_id, uname, uid, value, getattr(message, "message", "") or "", event_time)
+            message_id = upstream_id(getattr(message, "id", 0))
+            if value <= 0:
+                return
+            self._record_payment(client, event_time, uid, "super_chat", int(value.scaleb(3)),
+                                 (f"sc:{message_id}",) if message_id else (),
+                                 steel=value < 30, sc_log=(uname, getattr(message, "message", "") or ""))
             logger.info("[%s] SC ¥%.2f %s %s: %s", room_id, value, uname, uid, getattr(message, "message", "") or "")
         except Exception as exc:
             logger.exception("处理醒目留言记录时出错: %s", type(exc).__name__, exc_info=False)

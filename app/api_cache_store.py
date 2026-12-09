@@ -35,14 +35,19 @@ redis.call('ZREM', KEYS[3], ARGV[1])
 return 1
 """
 
-# Integer microseconds, half-open rolling second; denied requests do not extend it.
+# Redis admits a query before the client sends it to MySQL. This small guard
+# absorbs dispatch jitter without changing the HTTP IP rate-limit window.
+SQL_BUDGET_WINDOW_US = 1_020_000
+
+# Half-open rolling window in integer microseconds.
 WINDOW_SCRIPT = """
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 1000000)
+local window = tonumber(ARGV[3] or '1000000')
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
 if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
     local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-    return {0, math.max(1, tonumber(first[2]) + 1000000 - now)}
+    return {0, math.max(1, tonumber(first[2]) + window - now)}
 end
 redis.call('ZADD', KEYS[1], now, ARGV[2])
 redis.call('PEXPIRE', KEYS[1], 2000)
@@ -95,6 +100,14 @@ if fallback == 1 then body = redis.call('HGET', generation, '_empty:' .. ARGV[4]
     field = '_empty:' .. ARGV[4]
 else
     body = redis.call('HGET', generation, ARGV[1])
+    if not body and ARGV[5] == 'entry' then
+        if redis.call('HEXISTS', generation, '_entry-index') == 1 then
+            field = '_empty:' .. ARGV[4]
+        else
+            field = ARGV[4]
+        end
+        body = redis.call('HGET', generation, field)
+    end
     if not body and ARGV[2] ~= '' and redis.call('HEXISTS', generation, '_room:' .. ARGV[2]) == 0 then
         body = redis.call('HGET', generation, '_empty:' .. ARGV[4])
         field = '_empty:' .. ARGV[4]
@@ -245,6 +258,7 @@ class CacheStore:
                 self.key("sql-budget"),
                 self.sql_limit,
                 uuid.uuid4().hex,
+                SQL_BUDGET_WINDOW_US,
             )
             if allowed:
                 return
@@ -322,8 +336,12 @@ class CacheStore:
     def account_memory(self) -> None:
         """Bounded scan of our generations only, including old generations pending expiry."""
         total = 0
-        for key in self.client.scan_iter(match=self.key("generation:*"), count=100):
-            total += int(self.client.memory_usage(key) or 0)
+        with self.client.pipeline(transaction=False) as pipe:
+            for key in self.client.scan_iter(match=self.key("generation:*"), count=100):
+                pipe.memory_usage(key)
+                if len(pipe) >= 200:
+                    total += sum(int(size or 0) for size in pipe.execute())
+            total += sum(int(size or 0) for size in pipe.execute())
         self.client.set(self.key("bytes"), total)
         if total > self.max_bytes:
             raise CacheUnavailable("cache application memory budget exceeded")
@@ -367,11 +385,15 @@ class CacheStore:
     def read_year(self, year: str) -> bytes:
         return self._read(year, "/gift/by_month", None, "year")
 
-    def _read(self, period: str, path: str, room_id: int | None, kind: str) -> bytes:
+    def read_entry_slice(self, month: str, path: str, mode: str, ident: int) -> bytes:
+        return self._read(month, path, None, "month", f"{path}:{mode}:{ident}")
+
+    def _read(self, period: str, path: str, room_id: int | None, kind: str,
+              entry_field: str | None = None) -> bytes:
         from .repositories.tables import month_str
 
         current = month_str() if kind == "month" else month_str()[:4]
-        field = path if room_id is None else f"{path}:{room_id}"
+        field = entry_field or (path if room_id is None else f"{path}:{room_id}")
         result = self.client.eval(
             READ_SCRIPT,
             4,
@@ -383,6 +405,7 @@ class CacheStore:
             "" if room_id is None else str(room_id),
             period,
             path,
+            "entry" if entry_field else "",
         )
         if not result:
             raise CacheUnavailable("prewarm incomplete or month missing")
@@ -394,7 +417,7 @@ class CacheStore:
             raise CacheUnavailable("known cache field missing")
         if hashlib.sha256(body).hexdigest().encode() != digest:
             raise CacheUnavailable("cache body checksum mismatch")
-        if fallback:
+        if fallback and not entry_field:
             payload = json.loads(gzip.decompress(body))
             if isinstance(payload, list):
                 for row in payload:

@@ -48,7 +48,7 @@
 
    启动路径是 `main.py → app.gift → app.bootstrap`，同一进程的后台线程提供 `APP_HOST:APP_PORT` 上的 Uvicorn API（默认端口 4666）。B 站采集和接口调用保持单实例，禁止通过多个进程、多 Uvicorn worker 或开发自动重载重复启动采集。
 
-   宝塔继续收集采集控制台日志到原 `error.log`。API 日志独立写入项目根目录 `logs/api.log`，按 50 MiB 轮转到 `logs/api-history_logs/VR_douchong_日期_时间_log.log`；路径可通过 `API_LOG_PATH` 覆盖。目录权限、归档和请求耗时口径见[运行约定](./runtime.md#日志分离与归档)。
+   宝塔继续收集采集控制台日志到原 `error.log`。API 日志独立写入项目根目录 `logs/api.log`，按 50 MiB 轮转到 `logs/api-history_logs/VR_douchong_日期_时间_log.log.gz`；归档默认保留 30 天，路径可通过 `API_LOG_PATH` 覆盖。目录权限、归档和请求耗时口径见[运行约定](./runtime.md#日志分离与归档)。
 
 ## 开发检查
 

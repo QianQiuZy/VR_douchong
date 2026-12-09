@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import event_ingestion as ingestion
+from app import metrics_runtime
 from app.blivedm.models.web import SendGiftV2Message
 
 
@@ -63,48 +64,25 @@ def test_blind_box_writes_cost_based_profit_without_changing_revenue(
     assert (message.total_price, message.total_coin) == (price * num, total_coin)
 
     calls = []
-
-    def capture(name):
-        def record(*args, **kwargs):
-            calls.append((name, args, kwargs))
-        return record
-
     room_id = 1820703922
+    when = datetime.datetime(2026, 10, 21, 0, 37, 28)
     monkeypatch.setattr(ingestion.runtime_state, "CURRENT_SESSIONS", {room_id: session_id})
-    for target, attribute, name in [
-        (ingestion.RoomStatsMonthly, "add_amounts", "monthly"),
-        (ingestion.RoomBlindBoxMonthly, "add_amounts", "blind_monthly"),
-        (ingestion.LiveSession, "add_values_by_id", "session"),
-        (ingestion.LiveSession, "add_values_by_room_open", "open_session"),
-        (ingestion.RoomLiveStats, "add_metrics", "daily"),
-        (ingestion, "record_payment", "bucket"),
-        (ingestion, "record_whale_revenue", "whale"),
-        (ingestion, "register_payer", "payer"),
-    ]:
-        monkeypatch.setattr(target, attribute, capture(name))
-    monkeypatch.setattr(ingestion.MyHandler, "_resolve_session", lambda *args: session_id)
+    monkeypatch.setattr(ingestion, "persist_payment", calls.append)
+    if session_id is not None:
+        monkeypatch.setattr(metrics_runtime, "_buckets", {})
+        metrics_runtime.start_session(session_id, room_id, when)
 
     ingestion.MyHandler().handle(
         SimpleNamespace(room_id=room_id), {"cmd": "SEND_GIFT_V2", "data": raw},
     )
 
-    value = price * num / 1000
-    when = datetime.datetime(2026, 10, 21, 0, 37, 28)
-    assert ("monthly", (room_id, "202610"), {"gift": value}) in calls
-    assert ("blind_monthly", (room_id, "202610"), {"count": num, "profit": profit}) in calls
-    session_target = "session" if session_id else "open_session"
-    session_key = session_id or room_id
-    assert (session_target, (session_key,), {"gift": value}) in calls
-    assert (session_target, (session_key,), {"blind_box_count": num, "blind_box_profit": profit}) in calls
-    assert ("whale", (room_id, "202610", 50269896, price * num,
-                      "gift:4830033891890976256", "gift"), {}) in calls
-    daily, = [call for call in calls if call[0] == "daily"]
-    assert daily[1] == (room_id, when.date())
-    assert daily[2]["gift"] == value
+    event, = calls
+    assert (event.room_id, event.event_time, event.uid, event.coins) == (room_id, when, 50269896, price * num)
+    assert event.identities == ("gift:4830033891890976256:32126:0",)
+    assert (event.blind_count, event.blind_profit) == (num, profit)
     if session_id:
-        assert ("bucket", (session_id, when), {"gift": value, "payer_added": False}) in calls
-        assert ("bucket", (session_id, when), {"blind_box_count": num, "blind_box_profit": profit}) in calls
+        assert (event.target.session_id, event.target.bucket_index) == (session_id, 0)
     else:
-        assert not any(call[0] == "bucket" for call in calls)
+        assert event.target is None
     if cost is None:
         assert "盲盒成本未知" in caplog.text
