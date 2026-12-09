@@ -234,6 +234,8 @@ GUARD_PACKAGE_PRICES = {
     2: {3: 4794000, 6: 9588000, 12: 19176000},
     1: {3: 51994000},
 }
+GUARD_AWARD_PRICE = 198_000
+GUARD_AWARD_WINNER_PRICE = 1_900
 
 
 @dataclass(frozen=True)
@@ -343,7 +345,7 @@ class MyHandler(blivedm.BaseHandler):
 
     def _on_red_pocket_winners(self, client, command) -> None:
         data = command.get("data")
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("rp_type") not in (None, 2):
             return
         lot = upstream_id(data.get("lot_id"))
         winners = data.get("winner_info", data.get("winner_list", ()))
@@ -352,7 +354,11 @@ class MyHandler(blivedm.BaseHandler):
                           row[0] if isinstance(row, (list, tuple)) and row else None for row in winners)
             uids = {uid for uid in identities if valid_room_id(uid)}
             if uids:
-                attribution.winners[client.room_id].append((now_local(), lot, uids))
+                received = now_local()
+                draw = _timestamp_to_datetime(data.get("timestamp"))
+                if draw is None or draw > received + FUTURE_TOLERANCE:
+                    draw = received.replace(microsecond=0)
+                attribution.winners[client.room_id].append((draw, lot, uids))
 
     def _on_online_rank_count(self, client, command) -> None:
         data = command.get("data", {})
@@ -568,11 +574,11 @@ class MyHandler(blivedm.BaseHandler):
             num = int(message.num)
             if raw_price <= 0 or num <= 0:
                 return
-            red = raw_price == 1900
+            red = raw_price == GUARD_AWARD_WINNER_PRICE
             unit = getattr(message, "unit", "月")
             level = int(message.guard_level)
             if red:
-                total_coins = 198000
+                total_coins = GUARD_AWARD_PRICE
             elif unit == "月" and num in (3, 6, 12):
                 standard = GUARD_PACKAGE_PRICES.get(level, {}).get(num)
                 total_coins = standard if standard is not None and 2 * raw_price > standard else raw_price
@@ -584,13 +590,17 @@ class MyHandler(blivedm.BaseHandler):
             owner = (runtime_state.WS_EVENT_BUFFERS.get(client.room_id), self._event_target(client.room_id, event_time))
 
             def write():
-                uid, award = (winner, "")
+                award = ""
+                shares = ()
                 if red:
-                    uid, award = attribution.red_guard(
+                    purchaser, award = attribution.red_guard(
                         client.room_id, winner, upstream_id(getattr(message, "lot_id", 0)), event_time,
                     )
+                    shares = ((winner, GUARD_AWARD_WINNER_PRICE),
+                              (purchaser, GUARD_AWARD_PRICE - GUARD_AWARD_WINNER_PRICE))
                 identities = tuple(key for key in (f"guard:{identity}" if identity else "", award) if key)
-                self._record_payment(client, event_time, uid, "guard", total_coins, identities, captured_owner=owner)
+                self._record_payment(client, event_time, winner, "guard", total_coins, identities,
+                                     captured_owner=owner, whale_shares=shares)
 
             if red:
                 self._wait_for_attribution(write)

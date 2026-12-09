@@ -85,6 +85,10 @@ def ensure_nullable_daily_attention(table_name: str, columns: list[dict]) -> Non
 def ensure_runtime_schema() -> None:
     """Prepare metrics columns for current and old tables."""
     required_columns = {
+        "payment_receipt": {
+            "metrics_pending": "INT NOT NULL DEFAULT 0",
+            "attachment_metrics_pending": "INT NOT NULL DEFAULT 0",
+        },
         "live_session": {
             "duration_valid": "INT NOT NULL DEFAULT 1",
             "duration_ledger": "TEXT NULL",

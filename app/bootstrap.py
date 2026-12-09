@@ -265,6 +265,14 @@ def _flush_active_metrics(end_time: datetime.datetime) -> None:
     retry_failed_buckets()
 
 
+async def _capture_pending_danmaku() -> None:
+    try:
+        await asyncio.to_thread(danmaku_recovery.capture, tuple(runtime_state.DANMAKU_PENDING))
+    except (OSError, sqlite3.Error) as exc:
+        logger.error("[DanmakuRecovery] 退出暂存失败，剩余内存批次 rooms=%s error_type=%s",
+                     sorted(runtime_state.DANMAKU_PENDING), type(exc).__name__)
+
+
 async def pool_status_scheduler() -> None:
     while True:
         log_pool_status("periodic", level=logging.INFO)
@@ -331,15 +339,19 @@ async def main() -> None:
         await asyncio.gather(*workers, return_exceptions=True)
         await asyncio.gather(*(client.stop_and_close() for client in tuple(runtime_state.ROOM_CLIENTS.values())),
                              return_exceptions=True)
-        await danmaku_recovery.stop_collection()
+        unwritten_danmaku = await danmaku_recovery.stop_collection()
         await payments.close()
         payment_writer.writer = None
         for room_id in tuple(runtime_state.WS_EVENT_BUFFERS):
             runtime_state.take_ws_buffer(room_id)
-        try:
-            await asyncio.to_thread(danmaku_recovery.capture, tuple(runtime_state.DANMAKU_PENDING))
-        except (OSError, sqlite3.Error):
-            logger.exception("[DanmakuRecovery] 退出暂存失败，将直接落库后重试")
+        if unwritten_danmaku:
+            await danmaku_recovery.drain(5)
+            for room, pending in unwritten_danmaku.items():
+                if room not in runtime_state.DANMAKU_RECOVERY_ROOMS:
+                    await asyncio.to_thread(monitoring_jobs.persist_danmaku_batch, room, pending)
+                if not pending.is_empty():
+                    logger.error("[DanmakuRecovery] 停机时仍有未持久化批次 room_id=%s", room)
+        await _capture_pending_danmaku()
         await event_ingestion.entry_monitor.flush()
         snapshot_tasks = [snapshot.task for snapshot in runtime_state.SESSION_END_SNAPSHOTS.values()
                           if snapshot.task is not None]
@@ -349,7 +361,7 @@ async def main() -> None:
         runtime_state.SESSION_END_SNAPSHOTS.clear()
         try:
             await asyncio.to_thread(_flush_active_metrics, _now())
-            await asyncio.to_thread(danmaku_recovery.capture, tuple(runtime_state.DANMAKU_PENDING))
+            await _capture_pending_danmaku()
             await danmaku_recovery.drain(5)
         finally:
             if runtime_state.aiohttp_session:

@@ -18,6 +18,8 @@ class PaymentReceipt(Base):
     __tablename__ = "payment_receipt"
     token = Column(String(32), primary_key=True)
     attached = Column(Integer, nullable=False, default=0)
+    metrics_pending = Column(Integer, nullable=False, server_default="0")
+    attachment_metrics_pending = Column(Integer, nullable=False, server_default="0")
 
 
 class PaymentIdentity(Base):

@@ -288,7 +288,12 @@ def clean_room_registry(monkeypatch):
 
 
 def mock_memory_usage(client, monkeypatch):
-    # Substitute only the MEMORY command in the same production pipeline.
+    # fakeredis lacks MEMORY USAGE. Keep actual Redis accounting covered by integration tests.
+    def memory_usage(key, *, samples=0):
+        assert samples == 0
+        fields = client.hgetall(key)
+        return 128 + sum(len(k) + len(v) for k, v in fields.items()) if fields else None
+
     class OfflinePipeline:
         def __init__(self, pipeline):
             self.pipeline = pipeline
@@ -307,15 +312,17 @@ def mock_memory_usage(client, monkeypatch):
         def __getattr__(self, name):
             return getattr(self.pipeline, name)
 
-        def memory_usage(self, key):
+        def memory_usage(self, key, *, samples):
+            assert samples == 0
             self.memory_keys.append(key)
 
         def execute(self):
             if not self.memory_keys:
                 return self.pipeline.execute()
-            sizes = [sum(len(k) + len(v) for k, v in client.hgetall(key).items()) for key in self.memory_keys]
+            sizes = [memory_usage(key) for key in self.memory_keys]
             self.memory_keys.clear()
             return sizes
 
     original = client.pipeline
     monkeypatch.setattr(client, "pipeline", lambda *a, **kw: OfflinePipeline(original(*a, **kw)))
+    monkeypatch.setattr(client, "memory_usage", memory_usage)

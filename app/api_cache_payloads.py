@@ -278,8 +278,10 @@ class PayloadBuilder:
         values[f"_empty:{api_app.ENTRY_PATH}"] = encode({"items": []})
         for mode, index in (("room", by_room), ("uid", by_uid)):
             for ident, items in index.items():
-                values[f"{api_app.ENTRY_PATH}:{mode}:{ident}"] = encode({"items": items})
-        values["_entry-index"] = b"1"
+                field = f"{api_app.ENTRY_PATH}:{mode}:{ident}"
+                values[field] = encode({"items": items})
+                values[f"_entry-member:{field}"] = b"1"
+        values["_entry-index"] = b"2"
         if current:
             values[api_app.RECENT_PATH] = encode(
                 {"items": api_app._serialize_entry_rows(snapshot.recent_entries)}

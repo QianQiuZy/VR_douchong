@@ -119,7 +119,7 @@ def register_payer(
     room_id: int,
     session_id: int | None,
     bucket_index: int | None,
-    uid: int,
+    uid: int | tuple[int, ...],
     event_date: datetime.date,
     month: str,
     steel_coin: bool = False,
@@ -129,16 +129,17 @@ def register_payer(
 ) -> PayerRegistration:
     """Register the paid UID in every scope in one Redis round trip."""
     day = _date_key(event_date)
+    uids = (uid,) if isinstance(uid, int) else uid
     members = {
-        "daily": (f"vr:payer:day:{day}:{room_id}", (uid,)),
-        "monthly": (f"vr:payer:month:{month}:{room_id}", (uid,)),
+        "daily": (f"vr:payer:day:{day}:{room_id}", uids),
+        "monthly": (f"vr:payer:month:{month}:{room_id}", uids),
     }
     if session_id is not None:
-        members["session"] = (f"vr:payer:session:{session_id}", (uid,))
+        members["session"] = (f"vr:payer:session:{session_id}", uids)
         if bucket_index is not None:
-            members["bucket"] = (f"vr:payer:bucket:{session_id}:{bucket_index}", (uid,))
+            members["bucket"] = (f"vr:payer:bucket:{session_id}:{bucket_index}", uids)
     if steel_coin:
-        members["steel"] = (f"vr:steel:{day}:{room_id}", (uid,))
+        members["steel"] = (f"vr:steel:{day}:{room_id}", uids)
     result = _add_many(members, steel_date=day, legacy_key=f"vr:steel:{day}",
                        strict=strict, payment_token=payment_token)
     return PayerRegistration(result.get("session"), result.get("bucket"), result["daily"],

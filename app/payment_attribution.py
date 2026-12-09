@@ -4,6 +4,8 @@ import datetime
 import re
 from collections import defaultdict, deque
 
+GUARD_AWARD_WINDOW = datetime.timedelta(minutes=35)
+
 
 def upstream_id(value) -> str:
     if type(value) not in (str, int):
@@ -18,17 +20,19 @@ class Attribution:
         self.winners = defaultdict(lambda: deque(maxlen=128))
 
     def red_guard(self, room, winner, lot, at):
-        window = datetime.timedelta(minutes=10)
-        lots = {award_lot for when, award_lot, uids in self.winners.get(room, ())
-                if winner in uids and abs(at - when) <= window and (not lot or lot == award_lot)}
-        if len(lots) != 1:
+        draws = {}
+        for when, award_lot, uids in self.winners.get(room, ()):
+            if winner in uids and (not lot or lot == award_lot):
+                draws[award_lot] = min(when, draws.get(award_lot, when))
+        active = [(award_lot, draw) for award_lot, draw in draws.items()
+                  if draw <= at <= draw + GUARD_AWARD_WINDOW]
+        if len(active) != 1:
             return 0, ""
-        lot = lots.pop()
+        (lot, draw), = active
         purchasers = {payer for when, payment_lot, payer in self.pockets.get(room, ())
-                      if payment_lot == lot and abs(at - when) <= window and payer > 0}
-        if len(purchasers) != 1:
-            return 0, ""
-        return purchasers.pop(), f"guard:award:{lot}:{winner}"
+                      if payment_lot == lot and when <= draw and payer > 0}
+        payer = purchasers.pop() if len(purchasers) == 1 else 0
+        return payer, f"guard:award:{lot}:{winner}"
 
 
 attribution = Attribution()

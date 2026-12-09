@@ -2029,6 +2029,7 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     monkeypatch.setattr(payments, "_attach", fail_parent)
     with pytest.raises(OperationalError):
         payments.persist_payment(second)
+    assert not whale_metrics.is_whale_event_recorded(room, month_str(when), second.token)
     monkeypatch.setattr(payments, "_attach", original_attach)
 
     # Fail after the transaction context has committed to exercise the retry
@@ -2049,6 +2050,7 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     monkeypatch.setattr(payments, "Session", LostReply)
     with pytest.raises(OperationalError):
         payments.persist_payment(second)
+    assert not whale_metrics.is_whale_event_recorded(room, month_str(when), second.token)
     monkeypatch.setattr(payments, "Session", factory)
     assert payments.persist_payment(second)
     assert not payments.persist_payment(replace(second, token=uuid.uuid4().hex, identities=("gift:alias:9:0",)))
@@ -2085,6 +2087,153 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     report = json.loads(gzip.decompress(store.read(month_str(), "/gift/live_sessions", room)))
     assert report["room_id"] == room and report["sessions"][0]["gift"] == float(expected)
     cache.reader.close()
+
+
+def test_real_guard_award_projects_both_shares_once_after_redis_ack_loss(services, monkeypatch):
+    from dataclasses import replace
+
+    from app import DanmakuBucketTarget, redis_metrics
+    from app.repositories import payments, session_15m, tables
+    from conftest import _ORIG_INSPECT
+
+    _, engine, factory, start = services
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(tables, "engine", engine)
+    monkeypatch.setattr(tables, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(session_15m, "inspect", _ORIG_INSPECT)
+    at = start + datetime.timedelta(minutes=1)
+    month = month_str(at)
+    room, sid = 3_040_000_011, 601
+    with factory.begin() as db:
+        db.add(LiveSession(id=sid, room_id=room, start_time=start, month=month))
+    target = DanmakuBucketTarget(sid, room, month, 0, start, start + datetime.timedelta(minutes=15))
+    pay = payments.Payment.create(room, at, 7, "guard", 198_000, ("guard:award:601:7",),
+                                  whale_shares=((7, 1_900), (8, 196_100)))
+    whale_client = whale_metrics._client
+    whale_keys = whale_metrics._keys(room, month)
+    whale_client.delete(*whale_keys[:-1])
+    whale_client.hdel(whale_keys[-1], whale_keys[2])
+    write = payments.record_whale_revenue
+
+    def lose_ack(*args, **kwargs):
+        write(*args, **kwargs)
+        raise redis.ConnectionError("Redis committed before the reply was lost")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(payments, "record_whale_revenue", lose_ack)
+            with pytest.raises(redis.ConnectionError):
+                payments.persist_payment(pay)
+        with factory() as db:
+            assert db.get(RoomStatsMonthly, (room, month)).guard == Decimal("198.000")
+        assert payments.persist_payment(pay)
+        assert payments.persist_payment(replace(pay, target=target))
+        assert payments.persist_payment(replace(pay, target=target))
+        assert not payments.persist_payment(replace(pay, token=uuid.uuid4().hex, target=target))
+        with factory() as db:
+            for row in (db.get(RoomStatsMonthly, (room, month)), db.get(RoomLiveStats, (room, at.date())),
+                        db.get(LiveSession, sid), db.get(LiveSession15mStats, (sid, 0))):
+                assert (row.guard, row.payer_count) == (Decimal("198.000"), 2)
+        assert whale_client.hgetall(whale_keys[1]) == {b"7": b"1900", b"8": b"196100"}
+        assert whale_metrics.get_live_whale_metrics(room, month).total_revenue == 198_000
+        assert redis_metrics._client.smembers(f"vr:payer:bucket:{sid}:0") == {"7", "8"}
+    finally:
+        whale_client.delete(*whale_keys[:-1])
+
+
+def test_real_permanent_sql_failure_is_quarantined_without_writing_redis(services, monkeypatch, tmp_path):
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+
+    from app import payment_writer, redis_metrics
+    from app.repositories import payments
+
+    _, _, factory, start = services
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    monkeypatch.setattr(payments, "Session", factory)
+    room = 3_040_000_021
+    month = month_str(start)
+    whale_client = whale_metrics._client
+    whale_keys = whale_metrics._keys(room, month)
+    whale_client.delete(*whale_keys[:-1])
+    whale_client.hdel(whale_keys[-1], whale_keys[2])
+    bad = payments.Payment.create(room, start, 71, "super_chat", 3000, ("sc:bad",),
+                                  steel=True, sc_log=("viewer", "x" * 501))
+    good = payments.Payment.create(room, start, 81, "gift", 1000, ("gift:after-error",))
+
+    async def exercise():
+        worker = payment_writer.PaymentWriter(workers=1)
+        await worker.start()
+        try:
+            await worker.submit([bad, good])
+            await asyncio.wait_for(worker.queues[0].join(), 3)
+        finally:
+            await worker.close()
+
+    try:
+        asyncio.run(exercise())
+        with factory() as db:
+            monthly = db.get(RoomStatsMonthly, (room, month))
+            assert (monthly.gift, monthly.super_chat, monthly.payer_count) == (Decimal("1.000"), 0, 1)
+            assert not db.query(SuperChatLog).filter_by(room_id=room).count()
+        assert whale_client.hgetall(whale_keys[1]) == {b"81": b"1000"}
+        assert redis_metrics._client.smembers(f"vr:payer:month:{month}:{room}") == {"81"}
+        with closing(sqlite3.connect(tmp_path / "rooms.danmaku.sqlite3")) as db:
+            body, stage, error = db.execute("SELECT event, stage, error_type FROM payment_quarantine").fetchone()
+            assert (json.loads(body)["token"], stage, error) == (bad.token, "persist", "DataError")
+    finally:
+        whale_client.delete(*whale_keys[:-1])
+
+
+def test_real_payment_takes_session_lock_before_the_day_row(services, monkeypatch):
+    from sqlalchemy import event as sql_event
+
+    from app import DanmakuBucketTarget
+    from app.repositories import payments
+
+    _, engine, factory, start = services
+    monkeypatch.setattr(payments, "Session", factory)
+    at_session_lock = threading.Event()
+    target = DanmakuBucketTarget(1, 111111, month_str(start), 0, start, start + datetime.timedelta(minutes=15))
+    payment = payments.Payment.create(111111, start, 17, "gift", 1000, ("gift:lock-order",), target=target)
+
+    def observe(_conn, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith("SELECT id FROM live_session WHERE") and "FOR UPDATE" in statement:
+            at_session_lock.set()
+
+    sql_event.listen(engine, "before_cursor_execute", observe)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with engine.begin() as duration:
+                duration.execute(text("SELECT id FROM live_session WHERE id=1 FOR UPDATE"))
+                future = workers.submit(payments.persist_payment, payment)
+                assert at_session_lock.wait(3)
+                duration.execute(text("UPDATE room_live_stats SET duration=duration+5 WHERE room_id=111111"))
+            assert future.result(timeout=5)
+        with factory() as db:
+            assert db.get(RoomLiveStats, (111111, start.date())).duration == 3605
+            assert db.get(LiveSession, 1).gift == Decimal("13.500")
+    finally:
+        sql_event.remove(engine, "before_cursor_execute", observe)
+
+
+def test_real_memory_budget_counts_exact_staged_hash_size(services):
+    store, _, _, _ = services
+    month = month_str()
+    values = {f"/gift/entry:uid:{i}": b"xx" for i in range(50)}
+    values["/gift/entry"] = b"x" * 150_000
+    store.publish(month, values, store.clock())
+    generation = store.client.get(store.key(f"month:{month}"))
+    actual = store.client.memory_usage(generation, samples=0)
+    store.max_bytes = 2 * actual - 1
+    from app.api_cache_store import CacheUnavailable
+
+    with pytest.raises(CacheUnavailable, match="memory budget"):
+        store.publish(month, values, store.clock())
+    assert store.client.get(store.key(f"month:{month}")) == generation
+    assert list(store.client.scan_iter(match=store.key("generation:*"))) == [generation]
+    assert int(store.client.get(store.key("bytes"))) == actual
 
 
 def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(services, monkeypatch):

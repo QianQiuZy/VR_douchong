@@ -262,6 +262,45 @@ def test_payment_journal_drops_legacy_rnd_alias_for_gifts(monkeypatch, tmp_path)
     assert replayed == {"gift": (gift.token, gift.identities[:1]), "guard": (guard.token, guard.identities)}
 
 
+@pytest.mark.parametrize("mysql_down", [False, True])
+def test_payment_shutdown_is_bounded_when_journal_cannot_be_written(monkeypatch, tmp_path, caplog, mysql_down):
+    import asyncio
+    import sqlite3
+    import threading
+
+    from app import payment_writer
+    from app.repositories.payments import Payment
+
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    attempted = threading.Event()
+    persisted = []
+
+    def unwritable(_entries):
+        attempted.set()
+        raise sqlite3.OperationalError("permanent journal failure")
+
+    def persist(event):
+        if mysql_down:
+            raise ConnectionError("MySQL unavailable")
+        persisted.append(event.token)
+
+    monkeypatch.setattr(payment_writer, "_store", unwritable)
+    monkeypatch.setattr(payment_writer, "persist_payment", persist)
+    events = [Payment.create(301, datetime.datetime.now(), uid, "gift", 5000, ()) for uid in (1, 2)]
+
+    async def exercise():
+        worker = payment_writer.PaymentWriter(workers=1, capacity=1)
+        await worker.start()
+        worker.submit_later(events)
+        assert await asyncio.to_thread(attempted.wait, 1)
+        await asyncio.wait_for(worker.close(timeout=0.2, journal_timeout=0.02), timeout=1)
+
+    asyncio.run(exercise())
+    assert persisted == ([] if mysql_down else [event.token for event in events])
+    if mysql_down:
+        assert "未确认持久化 events=2" in caplog.text
+
+
 @pytest.mark.parametrize(("stage", "error", "isolation_fails"), [
     ("persist", ValueError, False),
     ("delete", RuntimeError, False),

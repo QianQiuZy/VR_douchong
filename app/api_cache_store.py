@@ -100,9 +100,10 @@ if fallback == 1 then body = redis.call('HGET', generation, '_empty:' .. ARGV[4]
     field = '_empty:' .. ARGV[4]
 else
     body = redis.call('HGET', generation, ARGV[1])
-    if not body and ARGV[5] == 'entry' then
-        if redis.call('HEXISTS', generation, '_entry-index') == 1 then
-            if redis.call('HEXISTS', generation, '_hash:' .. field) == 0 then
+    if ARGV[5] == 'entry' then
+        if redis.call('HGET', generation, '_entry-index') == '2' then
+            if redis.call('HEXISTS', generation, '_entry-member:' .. field) == 0 then
+                if body or redis.call('HEXISTS', generation, '_hash:' .. field) == 1 then return {} end
                 field = '_empty:' .. ARGV[4]
             end
         else
@@ -306,8 +307,7 @@ class CacheStore:
     def _publish(self, period: str, values: dict[str, bytes], stamp: float, kind: str) -> None:
         self.renew()
         generation = self.key(f"generation:{kind}:{period}:{uuid.uuid4().hex}")
-        self.account_memory()
-        total = int(self.client.get(self.key("bytes")) or 0)
+        total = self.account_memory()
         hashes = {
             f"_hash:{field}": hashlib.sha256(body).hexdigest()
             for field, body in values.items()
@@ -323,6 +323,10 @@ class CacheStore:
             pipe.hset(generation, mapping=mapping)
             pipe.expire(generation, 60)
             pipe.execute()
+        stage_size = self.client.memory_usage(generation, samples=0)
+        if stage_size is None or total + stage_size > self.max_bytes:
+            self.client.delete(generation)
+            raise CacheUnavailable("cache application memory budget exceeded")
         if not self.client.eval(
             PUBLISH_SCRIPT,
             4,
@@ -335,18 +339,19 @@ class CacheStore:
         ):
             raise CacheUnavailable("generation publication failed")
 
-    def account_memory(self) -> None:
-        """Bounded scan of our generations only, including old generations pending expiry."""
+    def account_memory(self) -> int:
+        """Count every hash field in our active and expiring generations."""
         total = 0
         with self.client.pipeline(transaction=False) as pipe:
             for key in self.client.scan_iter(match=self.key("generation:*"), count=100):
-                pipe.memory_usage(key)
+                pipe.memory_usage(key, samples=0)
                 if len(pipe) >= 200:
                     total += sum(int(size or 0) for size in pipe.execute())
             total += sum(int(size or 0) for size in pipe.execute())
         self.client.set(self.key("bytes"), total)
         if total > self.max_bytes:
             raise CacheUnavailable("cache application memory budget exceeded")
+        return total
 
     def ready(self) -> None:
         self.renew()

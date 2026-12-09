@@ -17,13 +17,14 @@ from uuid import uuid4
 
 import redis
 
-from . import Audience, DanmakuBucketTarget, DanmakuCounts, SenderBatch, danmaku_metrics, runtime_state
+from . import Audience, DanmakuBucketTarget, DanmakuCounts, PendingDanmaku, SenderBatch, danmaku_metrics, runtime_state
 from .models import LiveSession, LiveSession15mStats, RoomStatsMonthly
 
 logger = logging.getLogger(__name__)
 _worker: threading.Thread | None = None
 _captures: dict[int, asyncio.Task] = {}
 _async_capture = False
+_stop_capture = asyncio.Event()
 
 
 def connect_journal(path: Path) -> sqlite3.Connection:
@@ -45,7 +46,8 @@ def journal_path() -> Path:
 def refresh_rooms() -> None:
     path = journal_path()
     if path.exists():
-        with closing(connect_journal(path)) as db:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
             initialized = db.execute("SELECT 1 FROM sqlite_master WHERE name='batch'").fetchone()
             rooms = {int(str(row[0]).removeprefix("u")) for row in db.execute("SELECT DISTINCT room FROM batch")} if initialized else set()
     else:
@@ -101,7 +103,8 @@ def capture(rooms) -> None:
 
 
 def start_collection() -> None:
-    global _async_capture
+    global _async_capture, _stop_capture
+    _stop_capture = asyncio.Event()
     _async_capture = True
 
 
@@ -123,8 +126,12 @@ def schedule_capture(room_id: int) -> bool:
                 return
             except (OSError, sqlite3.Error) as exc:
                 logger.warning("[DanmakuRecovery] 待暂存 room_id=%s error_type=%s", room_id, type(exc).__name__)
-                await asyncio.sleep(delay)
-                delay = min(5, delay * 2)
+                try:
+                    await asyncio.wait_for(_stop_capture.wait(), timeout=delay)
+                except TimeoutError:
+                    delay = min(5, delay * 2)
+                else:
+                    return pending
 
     task = asyncio.create_task(persist(), name=f"danmaku-journal-{room_id}")
     _captures[room_id] = task
@@ -132,10 +139,32 @@ def schedule_capture(room_id: int) -> bool:
     return True
 
 
-async def stop_collection() -> None:
+async def stop_collection(timeout: float = 6) -> dict[int, PendingDanmaku]:
+    """Return definitely unwritten batches for the shutdown SQL fallback."""
     global _async_capture
     _async_capture = False
-    await asyncio.gather(*_captures.values())
+    captures = _captures.copy()
+    if not captures:
+        return {}
+    done, waiting = await asyncio.wait(captures.values(), timeout=timeout)
+    _stop_capture.set()
+    if waiting:
+        stopped, waiting = await asyncio.wait(waiting, timeout=0.1)
+        done.update(stopped)
+    if waiting:
+        # An ongoing SQLite commit may succeed after the deadline. Do not
+        # deliver its batch to SQL separately while the result is unknown.
+        logger.error("[DanmakuRecovery] 停机暂存超时 rooms=%s",
+                     sorted(room for room, task in captures.items() if task in waiting))
+    unwritten = {}
+    for room, task in captures.items():
+        if task not in done or task.cancelled():
+            continue
+        if error := task.exception():
+            logger.error("[DanmakuRecovery] 暂存结果未确认 room_id=%s error_type=%s", room, type(error).__name__)
+        elif (batch := task.result()) is not None:
+            unwritten[room] = batch
+    return unwritten
 
 
 def _deliver(db, stream, seq, room, token, data, deadline):
@@ -229,19 +258,22 @@ async def drain(seconds: float) -> None:
         return
     deadline = time.monotonic() + seconds
     next_attempt = 0.0
-    while runtime_state.DANMAKU_RECOVERY_ROOMS and time.monotonic() < deadline:
+    try:
+        while runtime_state.DANMAKU_RECOVERY_ROOMS and time.monotonic() < deadline:
+            if _worker is None or not _worker.is_alive():
+                refresh_rooms()
+                if not runtime_state.DANMAKU_RECOVERY_ROOMS:
+                    return
+                if time.monotonic() >= next_attempt:
+                    _worker = threading.Thread(target=replay, args=(journal_path(), deadline),
+                                               name="danmaku-recovery", daemon=True)
+                    _worker.start()
+                    next_attempt = time.monotonic() + 1
+            await asyncio.sleep(min(0.25, max(0, deadline - time.monotonic())))
         if _worker is None or not _worker.is_alive():
             refresh_rooms()
-            if not runtime_state.DANMAKU_RECOVERY_ROOMS:
-                return
-            if time.monotonic() >= next_attempt:
-                _worker = threading.Thread(target=replay, args=(journal_path(), deadline),
-                                           name="danmaku-recovery", daemon=True)
-                _worker.start()
-                next_attempt = time.monotonic() + 1
-        await asyncio.sleep(min(0.25, max(0, deadline - time.monotonic())))
-    if _worker is None or not _worker.is_alive():
-        refresh_rooms()
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("[DanmakuRecovery] 暂存日志暂不可读 error_type=%s", type(exc).__name__)
 
 
 async def retry_scheduler() -> None:

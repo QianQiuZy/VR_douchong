@@ -123,7 +123,8 @@ def test_toast_guard_records_same_package_value_at_every_scope(
     assert (event.category, event.coins, event.room_id, event.event_time) == (
         "guard", expected_coins, room_id, when,
     )
-    assert event.uid == (0 if raw_price == 1900 else uid)
+    assert event.uid == uid
+    assert event.whale_shares == (((uid, 1_900), (0, 196_100)) if raw_price == 1900 else ())
     assert event.identities == ("guard:test-payflow",)
     assert (event.target.session_id, event.target.month, event.target.bucket_index) == (session_id, "202611", 0)
 
@@ -197,32 +198,38 @@ def test_danmaku_scheduler_propagates_cancellation_without_flushing(monkeypatch)
         asyncio.run(monitoring_jobs.danmaku_flush_scheduler())
 
 
-def test_red_pocket_matches_room_and_lot_then_attributes_only_the_toast(monkeypatch):
+@pytest.mark.parametrize(("seconds", "sponsors"), [(0, (7, 8)), (2100, (7, 8)), (2101, (0, 0)), (-1, (0, 0))])
+def test_red_pocket_matches_room_and_lot_for_35_minutes_after_draw(monkeypatch, seconds, sponsors):
+    from app.payment_attribution import Attribution
+
     events = []
     when = datetime.datetime(2026, 12, 9, 15)
-    stamp = int(when.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
+    clock = [when]
+    draw = int(when.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
     monkeypatch.setattr(event_ingestion, "persist_payment", events.append)
-    monkeypatch.setattr(event_ingestion, "now_local", lambda: when)
+    monkeypatch.setattr(event_ingestion, "now_local", lambda: clock[0])
+    monkeypatch.setattr(event_ingestion, "attribution", Attribution())
     handler = event_ingestion.MyHandler()
     rooms = [SimpleNamespace(room_id=room) for room in (301, 302)]
 
     for client, payer in zip(rooms, (7, 8), strict=True):
         handler.handle(client, {"cmd": "POPULARITY_RED_POCKET_V2_NEW", "data": {
-            "lot_id": 98, "rp_type": 2, "price": 9805, "start_time": stamp, "uid": payer,
+            "lot_id": 98, "rp_type": 2, "price": 9805, "start_time": draw - 600, "uid": payer,
         }})
         handler.handle(client, {"cmd": "POPULARITY_RED_POCKET_V2_WINNER_LIST", "data": {
-            "lot_id": 98, "winner_info": [[51, "viewer", 1, 1]],
+            "lot_id": 98, "timestamp": draw, "rp_type": 2, "winner_info": [[51, "viewer", 1, 1]],
         }})
     assert events == []
+    clock[0] = when + datetime.timedelta(seconds=seconds)
     for client in rooms:
         handler._on_user_toast_v2(client, SimpleNamespace(
-            price=1900, num=1, start_time=stamp, guard_level=3, unit="月",
+            price=1900, num=1, start_time=draw + seconds, guard_level=3, unit="月",
             username="viewer", uid=51, payflow_id="toast-paid", lot_id=98, source=2,
         ))
-    assert [(e.room_id, e.uid, e.coins, e.identities) for e in events] == [
-        (301, 7, 198000, ("guard:toast-paid", "guard:award:98:51")),
-        (302, 8, 198000, ("guard:toast-paid", "guard:award:98:51")),
-    ]
+    for event, room, sponsor in zip(events, (301, 302), sponsors, strict=True):
+        assert (event.room_id, event.uid, event.coins) == (room, 51, 198_000)
+        assert event.whale_shares == ((51, 1_900), (sponsor, 196_100))
+        assert event.identities == (("guard:toast-paid", "guard:award:98:51") if sponsor else ("guard:toast-paid",))
 
 
 def test_notice_keeps_uid_zero_even_with_matching_animation(monkeypatch):

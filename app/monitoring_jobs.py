@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import ws_metric_sampling
 from . import (
     DanmakuCounts,
+    PendingDanmaku,
     danmaku_metrics,
     danmaku_recovery,
     rounded_concurrency,
@@ -179,6 +180,12 @@ def flush_pending_danmaku_for_room(
         except (OSError, sqlite3.Error):
             logger.exception("[DanmakuRecovery] 房间 %s 暂存失败，保留内存批次", room_id)
         return
+    persist_danmaku_batch(room_id, pending)
+    if pending.is_empty():
+        runtime_state.DANMAKU_PENDING.pop(room_id, None)
+
+
+def persist_danmaku_batch(room_id: int, pending: PendingDanmaku) -> None:
     total = sum(counts.total for counts in pending.sessions.values())
 
     def persist(items, key, scope, writer):
@@ -208,8 +215,6 @@ def flush_pending_danmaku_for_room(
     for target in tuple(pending.buckets):
         scope = danmaku_metrics.Scope(f"bucket:{target.session_id}:{target.bucket_index}", target.start_time, ranked=False)
         persist(pending.buckets, target, scope, LiveSession15mStats.add_danmaku_counts)
-    if pending.is_empty():
-        runtime_state.DANMAKU_PENDING.pop(room_id, None)
     logger.debug("[Danmaku] room_id=%s 下播/停用即时落库 +%s", room_id, total)
 
 

@@ -86,3 +86,37 @@ def test_shutdown_deadline_keeps_work_for_next_process(tmp_path, monkeypatch):
         release.set()
         if recovery._worker:
             recovery._worker.join(1)
+
+
+def test_stop_collection_returns_unwritten_batch_for_database_fallback(tmp_path, monkeypatch):
+    from app import monitoring_jobs
+
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    pending_room(7)
+    batch = runtime_state.DANMAKU_PENDING[7]
+
+    def unwritable(*_):
+        raise sqlite3.OperationalError("permanent journal failure")
+
+    committed = []
+
+    def save(room, month, counts):
+        committed.append((room, month, counts.total))
+        return True
+
+    monkeypatch.setattr(recovery, "_store_batches", unwritable)
+    monkeypatch.setattr(recovery.RoomStatsMonthly, "add_danmaku_counts", save)
+
+    async def exercise():
+        recovery.start_collection()
+        assert recovery.schedule_capture(7)
+        failed = await asyncio.wait_for(recovery.stop_collection(timeout=0.02), timeout=1)
+        assert failed == {7: batch}
+        await recovery.drain(0.5)
+        assert 7 not in runtime_state.DANMAKU_RECOVERY_ROOMS
+        monitoring_jobs.persist_danmaku_batch(7, failed[7])
+
+    asyncio.run(exercise())
+    assert committed == [(7, "202602", 1)]
+    assert batch.is_empty()

@@ -61,13 +61,16 @@ if redis.call('EXISTS', KEYS[3]) == 0 and redis.call('HEXISTS', KEYS[6], KEYS[3]
     return 0
 end
 ensure_rank()
-local uid, amount, category = ARGV[2], ARGV[3], ARGV[4]
-if uid ~= '0' then
-    redis.call('HINCRBY', KEYS[2], uid, amount)
-    redis.call('ZADD', KEYS[5], redis.call('HGET', KEYS[2], uid), uid)
-    redis.call('HINCRBY', KEYS[3], 'attributed_revenue', amount)
-else
-    redis.call('HINCRBY', KEYS[3], 'unattributed_revenue', amount)
+local amount, category = ARGV[2], ARGV[3]
+for i = 4, #ARGV, 2 do
+    local uid, share = ARGV[i], ARGV[i+1]
+    if uid ~= '0' then
+        redis.call('HINCRBY', KEYS[2], uid, share)
+        redis.call('ZADD', KEYS[5], redis.call('HGET', KEYS[2], uid), uid)
+        redis.call('HINCRBY', KEYS[3], 'attributed_revenue', share)
+    else
+        redis.call('HINCRBY', KEYS[3], 'unattributed_revenue', share)
+    end
 end
 redis.call('HINCRBY', KEYS[3], 'total_revenue', amount)
 redis.call('HINCRBY', KEYS[3], category, amount)
@@ -219,6 +222,7 @@ def record_whale_revenue(
     revenue_type: RevenueType,
     *,
     strict: bool = False,
+    shares: tuple[tuple[int, int], ...] = (),
 ) -> bool:
     """Atomically deduplicate and add one event to the Redis month cache."""
     if room_id <= 0 or amount <= 0 or not event_key:
@@ -226,6 +230,9 @@ def record_whale_revenue(
     category = _CATEGORY_FIELDS.get(revenue_type)
     if category is None:
         return False
+    shares = shares or ((uid, amount),)
+    if any(part <= 0 for _, part in shares) or sum(part for _, part in shares) != amount:
+        raise ValueError("Payment shares must sum to the original amount")
     keys = _keys(room_id, month)
     try:
         result = _client.eval(
@@ -233,9 +240,9 @@ def record_whale_revenue(
             len(keys),
             *keys,
             event_key,
-            str(max(0, uid)),
             str(int(amount)),
             category,
+            *(value for payer, part in shares for value in (str(max(0, payer)), str(part))),
         )
     except redis.RedisError as exc:
         if strict:
