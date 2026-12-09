@@ -11,12 +11,11 @@ def reported_start(info: dict, now: datetime.datetime) -> datetime.datetime | No
     raw = info.get("live_time")
     try:
         if str(raw).isdigit() and int(raw) > 0:
-            start = datetime.datetime.fromtimestamp(int(raw))
+            start = datetime.datetime.fromtimestamp(int(raw), runtime_state.SHANGHAI).replace(tzinfo=None)
         else:
             # get_info supplies a Shanghai wall-clock string.
             start = datetime.datetime.strptime(str(raw), "%Y-%m-%d %H:%M:%S")
-            start = start.replace(tzinfo=runtime_state.SHANGHAI).astimezone().replace(tzinfo=None)
-        return start if 946684800 <= start.timestamp() and start <= now else None
+        return start if 946684800 <= start.replace(tzinfo=runtime_state.SHANGHAI).timestamp() and start <= now else None
     except (ValueError, OverflowError, OSError):
         return None
 

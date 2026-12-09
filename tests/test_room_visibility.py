@@ -288,7 +288,7 @@ def test_hide_does_not_touch_collection_or_configuration(published, monkeypatch)
     event_ingestion.MyHandler()._on_gift(
         client,
         SimpleNamespace(
-            total_price=2000, total_coin=2000, gift_name="test", num=2, uname="viewer", uid=1
+            coin_type="gold", total_price=2000, total_coin=2000, gift_name="test", num=2, uname="viewer", uid=1
         ),
     )
     assert [name for name, *_ in calls] == ["monthly", "session", "daily"]

@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -40,7 +41,7 @@ def test_handler_records_gift_guard_sc_notice_and_danmaku(monkeypatch):
     monkeypatch.setattr(event_ingestion, "register_payer", lambda *args, **kwargs: None)
     monkeypatch.setattr(event_ingestion.SuperChatLog, "log_sc", lambda *args, **kwargs: calls.append(("sc", kwargs)))
     handler = event_ingestion.MyHandler()
-    handler.__getattribute__("_on_gift")(client, SimpleNamespace(total_price=1000, total_coin=1000, gift_name="gift", num=1, uname="u", uid=1))
+    handler.__getattribute__("_on_gift")(client, SimpleNamespace(coin_type="gold", total_price=1000, total_coin=1000, gift_name="gift", num=1, uname="u", uid=1))
     handler.__getattribute__("_on_user_toast_v2")(client, SimpleNamespace(price=1000, num=1, guard_level=3, username="u", uid=1))
     handler.__getattribute__("_on_super_chat")(client, SimpleNamespace(price=30, uname="u", uid=1, message="sc", time=1_700_000_000))
     handler.__getattribute__("_on_common_notice_danmaku")(client, SimpleNamespace(content_segments=[SimpleNamespace(text="u"), SimpleNamespace(text="干杯之旅")], content_text="u 干杯之旅"))
@@ -79,6 +80,58 @@ def test_captain_purchase_is_recorded_once_across_paired_commands(monkeypatch):
 
     assert calls == ["monthly", "session", "payer", "daily", "15m"]
     runtime_state.CURRENT_SESSIONS.pop(room_id, None)
+
+
+@pytest.mark.parametrize(
+    "level,num,raw_price,unit,source,expected_coins",
+    [
+        (2, 12, 19576000, "月", 0, 19176000),  # Capture 20261115-201622-1820703922.log:24311
+        (2, 12, 9588000, "月", 1, 9588000),
+        (2, 12, 9588001, "月", 1, 19176000),
+        (1, 6, 99999000, "月", 0, 99999000),
+        (1, 12, 199999000, "月", 0, 199999000),
+        (3, 1, 168000, "月", 1, 168000),
+        (3, 1, 1900, "月", 0, 198000),
+        (3, 3, 200000, "*3天", 0, 600000),
+    ],
+)
+def test_toast_guard_records_same_package_value_at_every_scope(
+    monkeypatch, level, num, raw_price, unit, source, expected_coins,
+):
+    room_id, session_id, uid = 1820703922, 44, 7
+    timestamp = 1794748269
+    when = datetime.datetime(2026, 11, 15, 21, 11, 9)
+    runtime_state.CURRENT_SESSIONS[room_id] = session_id
+    monthly, daily, session, bucket, whale, payer = (Mock(return_value=None) for _ in range(6))
+    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", monthly)
+    monkeypatch.setattr(event_ingestion.RoomLiveStats, "add_metrics", daily)
+    monkeypatch.setattr(event_ingestion.LiveSession, "add_values_by_id", session)
+    monkeypatch.setattr(event_ingestion, "record_payment", bucket)
+    monkeypatch.setattr(event_ingestion, "record_whale_revenue", whale)
+    monkeypatch.setattr(event_ingestion, "register_payer", payer)
+    payload = {
+        "sender_uinfo": {"uid": uid, "base": {"name": "viewer"}},
+        "guard_info": {"guard_level": level, "start_time": timestamp, "end_time": timestamp},
+        "pay_info": {"price": raw_price, "num": num, "unit": unit},
+        "gift_info": {"gift_id": 1},
+        "option": {"source": source},
+        "toast_msg": "",
+    }
+    event_ingestion.MyHandler().handle(
+        SimpleNamespace(room_id=room_id), {"cmd": "USER_TOAST_MSG_V2", "data": payload},
+    )
+
+    value = expected_coins / 1000
+    monthly.assert_called_once_with(room_id, "202611", guard=value)
+    daily.assert_called_once_with(
+        room_id, when.date(), gift=0.0, guard=value, super_chat=0.0, payer_count=None, steel_coin_delta=0,
+    )
+    session.assert_called_once_with(session_id, guard=value)
+    bucket.assert_called_once_with(session_id, when, payer_added=False, guard=value)
+    whale.assert_called_once_with(
+        room_id, "202611", uid, expected_coins, f"guard:{room_id}:{uid}:{timestamp}:{level}:{num}:{raw_price}", "guard",
+    )
+    payer.assert_called_once()
 
 
 def test_super_chat_recovers_open_session_before_runtime_bucket_write(monkeypatch):
@@ -138,9 +191,13 @@ def test_guard_worker_cancellation_cleans_queue(monkeypatch):
     runtime_state.GUARD_FANS_QUEUE.put_nowait((304, None, None))
     monkeypatch.setattr(monitoring_jobs.bilibili_gateway, "fetch_guard_counts", guard_counts)
     monkeypatch.setattr(monitoring_jobs.asyncio, "sleep", cancelled_sleep)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(monitoring_jobs.guard_fans_worker())
-    assert runtime_state.GUARD_FANS_QUEUE.empty()
+
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await monitoring_jobs.guard_fans_worker()
+        await asyncio.wait_for(runtime_state.GUARD_FANS_QUEUE.join(), timeout=1)
+
+    asyncio.run(run())
 
 
 def test_danmaku_scheduler_propagates_cancellation_without_flushing(monkeypatch):

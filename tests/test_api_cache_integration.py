@@ -1121,7 +1121,7 @@ def opening_ws(services, monkeypatch, tmp_path):
 
 def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, monkeypatch, request):
     from types import SimpleNamespace
-    from app import danmaku_metrics, event_ingestion, metrics_runtime, monitoring_jobs, redis_metrics
+    from app import danmaku_metrics, event_ingestion, metrics_runtime, monitoring_jobs, redis_metrics, ws_event_buffer
     from app.models import RoomBlindBoxMonthly
 
     factory, first_day = opening_ws
@@ -1129,6 +1129,17 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
     client = SimpleNamespace(room_id=room)
     start = first_day + datetime.timedelta(hours=12)
     timestamp = int(start.timestamp())
+    month = start.strftime("%Y%m")
+    whale_prefixes = (
+        whale_metrics.WHALE_TOTALS_PREFIX, whale_metrics.WHALE_STATE_PREFIX,
+        whale_metrics._UID_PREFIX, whale_metrics._DEDUPE_PREFIX,
+    )
+    whale_keys = [f"{prefix}:{month}:{room}" for prefix in whale_prefixes]
+    whale_client = whale_metrics._client
+    whale_client.delete(*whale_keys)
+    request.addfinalizer(lambda: whale_client.delete(*whale_keys))
+    elapsed = [0.0]
+    monkeypatch.setattr(ws_event_buffer, "monotonic", lambda: elapsed[0])
     monkeypatch.setattr(danmaku_metrics, "_started", first_day)
     payer_client = redis.Redis(host="127.0.0.1", port=int(os.environ["VR_CACHE_TEST_REDIS_PORT"]), db=12)
     monkeypatch.setattr(redis_metrics, "_client", payer_client)
@@ -1140,23 +1151,34 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
     def send_gift(seconds, value, uid, cost=None):
         handler._on_gift(client, SimpleNamespace(
             gift_name="gift", uid=uid, uname="QA", num=1, timestamp=timestamp + seconds,
-            total_price=value, total_coin=value if cost is None else cost, is_blind_box=cost is not None,
+            coin_type="gold", total_price=value, total_coin=value if cost is None else cost,
+            is_blind_box=cost is not None,
         ))
 
     send_gift(-1, 10000, 99)
     send_gift(0, 2000, 101)
     send_gift(1, 1500, 101, cost=2000)
-    handler._on_user_toast_v2(client, SimpleNamespace(uid=102, price=198000, num=1, guard_level=3, start_time=timestamp+2))
+    handler.handle(client, {"cmd": "USER_TOAST_MSG_V2", "data": {
+        "sender_uinfo": {"uid": 102, "base": {"name": "viewer"}},
+        "guard_info": {"guard_level": 2, "start_time": timestamp + 2, "end_time": timestamp + 2},
+        "pay_info": {"price": 19576000, "num": 12, "unit": "月"},
+        "gift_info": {"gift_id": 1},
+        "option": {"source": 1},
+        "toast_msg": "",
+    }})
     handler._on_super_chat(client, SimpleNamespace(uid=102, price=20, message="SC", start_time=timestamp+3))
     for delta in (-1, 0, 4):
         handler._on_danmaku(client, SimpleNamespace(uid=103, timestamp=timestamp+delta, dm_type=1))
+    elapsed[0] = 45
+    send_gift(46, 3000, 105)  # Upstream clock is one second ahead.
+    send_gift(48, 4000, 106)  # Outside the replay tolerance.
     assert monitoring_jobs._apply_room_status(room, offline, start)
     with factory() as sql:
         assert not sql.query(LiveSession).filter_by(room_id=room).count()
         assert sql.query(SuperChatLog).filter_by(room_id=room).count() == 1
-    assert len(runtime_state.WS_EVENT_BUFFERS[room].events) == 8
+    assert len(runtime_state.WS_EVENT_BUFFERS[room].events) == 10
     assert not monitoring_jobs._apply_room_status(room, {"live_status": 1}, start)
-    now = start + datetime.timedelta(seconds=5)
+    now = start + datetime.timedelta(seconds=45)
     for _ in range(2):
         assert monitoring_jobs._apply_room_status(room, live, now)
     assert room not in runtime_state.WS_EVENT_BUFFERS
@@ -1165,17 +1187,19 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
         f"vr:payer:session:{sid}", f"vr:payer:bucket:{sid}:0",
         f"vr:payer:day:{start:%Y%m%d}:{room}", f"vr:payer:month:{start:%Y%m}:{room}", f"vr:steel:{start:%Y%m%d}",
     ))
-    send_gift(6, 1000, 104)
-    metrics_runtime.checkpoint_session(sid, start + datetime.timedelta(seconds=7))
-    month = start.strftime("%Y%m")
+    send_gift(49, 1000, 104)
+    metrics_runtime.checkpoint_session(sid, start + datetime.timedelta(seconds=50))
+    assert [int(value) for value in whale_client.hmget(
+        whale_keys[0], "gift_revenue", "guard_revenue", "super_chat_revenue", "event_count",
+    )] == [21500, 19176000, 20000, 8]
     with factory() as sql:
         for row in (sql.get(LiveSession, sid), sql.get(LiveSession15mStats, (sid, 0))):
-            assert (row.gift, row.guard, row.super_chat, row.payer_count) == (4.5, 198, 20, 3)
+            assert (row.gift, row.guard, row.super_chat, row.payer_count) == (7.5, 19176, 20, 4)
             assert (row.blind_box_count, row.blind_box_profit) == (1, -5)
             assert row.danmaku_count == row.emoticon_danmaku_count == 2
             assert row.danmaku_user_count == 1
         for row in (sql.get(RoomStatsMonthly, (room, month)), sql.get(RoomLiveStats, (room, start.date()))):
-            assert (row.gift, row.guard, row.super_chat, row.payer_count) == (14.5, 198, 20, 4)
+            assert (row.gift, row.guard, row.super_chat, row.payer_count) == (21.5, 19176, 20, 6)
         assert sql.query(RoomBlindBoxMonthly).filter_by(room_id=room).one().blind_box_count == 1
         assert sql.get(RoomLiveStats, (room, start.date())).steel_coin_count == 1
         assert sql.query(SuperChatLog).filter_by(room_id=room).count() == 1
@@ -1244,7 +1268,7 @@ def test_opening_payments_survive_collector_restart(opening_ws, monkeypatch, req
     assert monitoring_jobs._apply_room_status(room, {"live_status": 0}, start)
     event_ingestion.MyHandler()._on_gift(SimpleNamespace(room_id=room), SimpleNamespace(
         gift_name="gift", uid=101, uname="QA", num=1, timestamp=int(now.timestamp()),
-        total_price=5000, total_coin=5000, is_blind_box=False,
+        coin_type="gold", total_price=5000, total_coin=5000, is_blind_box=False,
     ))
 
     def interrupted_redis(*args):

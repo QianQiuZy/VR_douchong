@@ -39,7 +39,7 @@ from .redis_metrics import register_payer
 from .repositories.entries import save_entries
 from .runtime_state import SHANGHAI
 from .whale_metrics import record_whale_revenue
-from .ws_event_buffer import BucketPayments
+from .ws_event_buffer import FUTURE_TOLERANCE, BucketPayments
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +234,12 @@ COMMON_NOTICE_GIFT_COIN_MAP = {
     "鸿运小电视": 1000000,
 }
 
+GUARD_PACKAGE_PRICES = {
+    3: {3: 534000, 6: 1038000, 12: 2046000},
+    2: {3: 4794000, 6: 9588000, 12: 19176000},
+    1: {3: 51994000},
+}
+
 
 @dataclass(frozen=True)
 class EventDependencies:
@@ -262,10 +268,10 @@ def _timestamp_to_datetime(value: float | str | None) -> datetime.datetime | Non
         return None
     try:
         seconds = int(value)
-        if seconds > 1_000_000_000_000:
-            seconds //= 1000
+        if seconds >= 1_000_000_000_000:
+            seconds /= 1000
         if seconds >= 946684800:
-            return datetime.datetime.fromtimestamp(seconds).astimezone().replace(tzinfo=None)
+            return datetime.datetime.fromtimestamp(seconds, SHANGHAI).replace(tzinfo=None)
     except (TypeError, ValueError, OSError, OverflowError):
         return None
     return None
@@ -279,11 +285,12 @@ def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.date
     window = runtime_state.take_ws_buffer(room_id)
     if window is None:
         return False
+    latest = now + FUTURE_TOLERANCE
     payments = {}
     pending = runtime_state.DANMAKU_PENDING.get(room_id)
     has_danmaku = False
     for _, event_time, metrics, uid in window.events:
-        if not start <= event_time <= now:
+        if not start <= event_time <= latest:
             continue
         target = danmaku_bucket_target(session_id, event_time)
         if isinstance(metrics, DanmakuCounts):
@@ -458,9 +465,9 @@ class MyHandler(blivedm.BaseHandler):
     ) -> dict | None:
         dependencies = _configured_dependencies()
         value = total_coin / 1000
-        event_time = event_time or datetime.datetime.now().astimezone().replace(tzinfo=None)
+        event_time = event_time or now_local()
         resolved_event_key = event_key or (
-            f"gift:{client.room_id}:{uid}:{int(event_time.timestamp())}:"
+            f"gift:{client.room_id}:{uid}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}:"
             f"{gift_name}:{num}:{total_coin}"
         )
         buffered = self._record_payment(client, event_time, uid, "gift", value, int(total_coin), resolved_event_key)
@@ -491,7 +498,7 @@ class MyHandler(blivedm.BaseHandler):
             window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
             if window is None and runtime_state.LAST_STATUS.get(room_id, 0) != 1:
                 return
-            event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or datetime.datetime.now().astimezone().replace(tzinfo=None)
+            event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or now_local()
             counts = DanmakuCounts.from_privilege_type(
                 int(getattr(message, "privilege_type", 0) or 0),
                 dm_type=getattr(message, "dm_type", 0),
@@ -516,13 +523,27 @@ class MyHandler(blivedm.BaseHandler):
 
     def _on_gift(self, client, message) -> None:
         try:
+            if message.coin_type != "gold":
+                return
             total_coin = message.total_coin
-            event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or datetime.datetime.now().astimezone().replace(tzinfo=None)
+            value = message.total_price
+            is_blind_box = getattr(message, "is_blind_box", None)
+            if is_blind_box is None:
+                is_blind_box = value != total_coin
+            cost = None
+            if is_blind_box:
+                cost = getattr(message, "blind_cost_coin", None)
+                if cost is None and int(total_coin or 0) > 0:
+                    cost = int(total_coin)
+            # A paid box can have a zero-value award and still incur a cost.
+            if value <= 0 and not (value == 0 and cost is not None and cost > 0):
+                return
+            event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or now_local()
             buffered = self._record_gift(
                 client,
                 message.gift_name,
                 message.num,
-                message.total_price,
+                value,
                 message.uname,
                 message.uid,
                 True,
@@ -533,17 +554,11 @@ class MyHandler(blivedm.BaseHandler):
                     else None
                 ),
             )
-            is_blind_box = getattr(message, "is_blind_box", None)
-            if is_blind_box is None:
-                is_blind_box = message.total_price != total_coin
             if is_blind_box:
-                cost = getattr(message, "blind_cost_coin", None)
-                if cost is None and int(total_coin or 0) > 0:
-                    cost = int(total_coin)
                 self._record_blind_box(
                     client,
                     int(message.num or 0),
-                    int(message.total_price or 0),
+                    int(value),
                     cost,
                     event_time,
                     buffered,
@@ -561,7 +576,7 @@ class MyHandler(blivedm.BaseHandler):
             if coin_value is None:
                 logger.info("[%s] COMMON_NOTICE_DANMAKU 未匹配礼物价格: %s", client.room_id, gift_name)
                 return
-            event_time = datetime.datetime.now().astimezone().replace(tzinfo=None)
+            event_time = now_local()
             self._record_gift(
                 client,
                 gift_name,
@@ -569,7 +584,7 @@ class MyHandler(blivedm.BaseHandler):
                 coin_value,
                 sender,
                 event_time=event_time,
-                event_key=f"common_notice:{client.room_id}:{sender}:{gift_name}:{int(event_time.timestamp())}",
+                event_key=f"common_notice:{client.room_id}:{sender}:{gift_name}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}",
             )
         except Exception as exc:
             logger.exception("处理 COMMON_NOTICE_DANMAKU 礼物记录时出错: %s", type(exc).__name__, exc_info=False)
@@ -581,29 +596,33 @@ class MyHandler(blivedm.BaseHandler):
         uid: int,
         guard_level: int,
         num: int,
-        price: int,
+        raw_price: int,
         start_time: float | str | None,
         event_key: str | None = None,
+        *,
+        unit: str,
     ) -> None:
         room_id = client.room_id
         if room_id is None:
             return
-        total_coins = int(price) * int(num)
-        is_red_pack = int(price) == 1900
+        raw_price, num = int(raw_price), int(num)
+        is_red_pack = raw_price == 1900
         if is_red_pack:
             total_coins = 198000
-        if int(num) != 1:
-            mappings = {
-                3: {3: 534000, 6: 1038000, 12: 2046000},
-                2: {3: 4794000, 6: 9588000, 12: 19176000},
-                1: {3: 51994000},
-            }
-            total_coins = mappings.get(int(guard_level), {}).get(int(num), total_coins)
+        elif unit == "月" and num in (3, 6, 12):
+            standard_price = GUARD_PACKAGE_PRICES.get(int(guard_level), {}).get(num)
+            total_coins = (
+                standard_price
+                if standard_price is not None and 2 * raw_price > standard_price
+                else raw_price
+            )
+        else:
+            total_coins = raw_price * num
         value = total_coins / 1000
-        event_time = _timestamp_to_datetime(start_time) or datetime.datetime.now().astimezone().replace(tzinfo=None)
+        event_time = _timestamp_to_datetime(start_time) or now_local()
         resolved_event_key = event_key or (
-            f"guard:{room_id}:{uid}:{int(event_time.timestamp())}:"
-            f"{guard_level}:{num}:{price}"
+            f"guard:{room_id}:{uid}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}:"
+            f"{guard_level}:{num}:{raw_price}"
         )
         self._record_payment(client, event_time, uid, "guard", value, total_coins, resolved_event_key)
         logger.info(
@@ -632,6 +651,7 @@ class MyHandler(blivedm.BaseHandler):
                     f"{getattr(message, 'start_time', 0)}:{getattr(message, 'guard_level', 0)}:"
                     f"{getattr(message, 'num', 0)}:{getattr(message, 'price', 0)}"
                 ),
+                unit=getattr(message, "unit", ""),
             )
         except Exception as exc:
             logger.exception("处理舰长记录时出错: %s", type(exc).__name__, exc_info=False)
@@ -647,7 +667,7 @@ class MyHandler(blivedm.BaseHandler):
                 event_time = _timestamp_to_datetime(getattr(message, "timestamp", None))
             if event_time is None:
                 event_time = _timestamp_to_datetime(getattr(message, "ts", None))
-            event_time = event_time or datetime.datetime.now().astimezone().replace(tzinfo=None)
+            event_time = event_time or now_local()
             user_info = getattr(message, "user_info", None)
             uname = getattr(message, "uname", "") or (user_info.get("uname", "") if isinstance(user_info, dict) else "")
             uid = getattr(message, "uid", 0) or (user_info.get("uid", 0) if isinstance(user_info, dict) else 0)
@@ -655,7 +675,7 @@ class MyHandler(blivedm.BaseHandler):
             event_key = (
                 f"sc:{room_id}:{message_id}"
                 if message_id
-                else f"sc:{room_id}:{uid}:{int(event_time.timestamp())}:{value}:{getattr(message, 'message', '')}"
+                else f"sc:{room_id}:{uid}:{int(event_time.replace(tzinfo=SHANGHAI).timestamp())}:{value}:{getattr(message, 'message', '')}"
             )
             self._record_payment(
                 client, event_time, uid, "super_chat", value, int(value) * 1000, event_key, steel_coin=value < 30,

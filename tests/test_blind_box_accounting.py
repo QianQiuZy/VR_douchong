@@ -49,6 +49,7 @@ def _packet(num, price, total_coin, blind_price):
         (2, 9000, 9000, 15000, 30000, -120),
         (1, 9000, 15000, 0, 15000, -60),
         (1, 9000, 0, 0, None, 0),
+        (1, 0, 0, 15000, 15000, -150),
     ],
 )
 @pytest.mark.parametrize("session_id", [44, None])

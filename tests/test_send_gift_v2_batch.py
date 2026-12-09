@@ -44,7 +44,7 @@ def test_v2_free_batch_remains_free_even_with_a_nominal_unit_price():
 
 def test_v2_normal_batch_does_not_trigger_blind_box_accounting(monkeypatch):
     # Given: a normal V2 batch and the actual websocket ingestion handler.
-    proto = SendGiftV2(gift=[GiftData(gift_id=1, gift_name="batch", num=10, price=100, total_coin=100)])
+    proto = SendGiftV2(gift=[GiftData(gift_id=1, gift_name="batch", num=10, price=100, total_coin=100, coin_type="gold")])
     handler = event_ingestion.MyHandler()
     values = []
     blind_calls = []

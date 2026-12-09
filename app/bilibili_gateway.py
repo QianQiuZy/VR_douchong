@@ -304,21 +304,26 @@ async def fetch_fans_count(uid: int, room_id: int) -> int | None:
         return None
     try:
         async with session.get(FANS_API, params={"ruid": str(uid), "page_size": "1", "page": "1"}, timeout=aiohttp.ClientTimeout(total=10), headers={"User-Agent": USER_AGENT, "Referer": "https://live.bilibili.com"}) as response:
-            if response.status != 200:
+            if not 200 <= response.status < 300:
                 logger.warning("[Fans] room_id=%s HTTP %s", room_id, response.status)
                 return None
             try:
                 payload = await response.json(content_type=None)
-            except ContentTypeError:
-                logger.warning("[Fans] room_id=%s 返回非 JSON，前 200 字：%s", room_id, (await response.text())[:200])
+            except (ContentTypeError, ValueError):
+                logger.warning("[Fans] room_id=%s 返回非 JSON", room_id)
                 return None
     except Exception as exc:
         logger.exception("[Fans] room_id=%s 请求异常: %s", room_id, type(exc).__name__, exc_info=False)
         return None
-    try:
-        count = int((payload.get("data") or {}).get("num", 0))
-    except (TypeError, ValueError):
-        count = 0
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if type(code) is not int or code != 0:
+        logger.warning("[Fans] room_id=%s 无效业务响应 code=%s", room_id, code if type(code) is int else None)
+        return None
+    data = payload.get("data")
+    count = data.get("num") if isinstance(data, dict) else None
+    if type(count) is not int or count < 0:
+        logger.warning("[Fans] room_id=%s 无效粉丝团数量", room_id)
+        return None
     logger.info("[Fans] room_id=%s 粉丝团数量=%s", room_id, count)
     return count
 

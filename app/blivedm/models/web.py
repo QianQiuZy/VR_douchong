@@ -711,7 +711,7 @@ class UserToastV2Message:
     num: int = 0  # 可以理解为礼物数量？
     """数量"""
     price: int = 0
-    """单价金瓜子数"""
+    """原始 pay_info.price（金瓜子），保留 WS 金额口径"""
     unit: str = ''
     """单位，根据开放平台的文档，正常单位为“月”，如为其他内容，无视`guard_num`以本字段内容为准，例如`*3天`"""
     gift_id: int = 0

@@ -8,6 +8,7 @@ import datetime
 import logging
 import random
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import replace
 
 import redis
@@ -43,7 +44,7 @@ STARTUP_AUTH_WAIT_SECONDS = 60
 
 
 def _now() -> datetime.datetime:
-    return datetime.datetime.now().astimezone().replace(tzinfo=None)
+    return event_ingestion.now_local()
 
 
 def _next_daily_target(now: datetime.datetime, hour: int, minute: int) -> datetime.datetime:
@@ -233,6 +234,14 @@ async def capture_end_snapshot(snapshot: runtime_state.SessionEndSnapshot) -> No
     await asyncio.gather(*reads)
 
 
+@contextmanager
+def _isolate_job(task: str, room_id: int | None = None):
+    try:
+        yield
+    except Exception as exc:
+        logger.error("[Worker] task=%s room_id=%s 处理失败 error_type=%s", task, room_id, type(exc).__name__)
+
+
 async def attention_worker() -> None:
     while True:
         room_id, session_id, phase, target_date = await runtime_state.ATTENTION_QUEUE.get()
@@ -249,7 +258,7 @@ async def attention_worker() -> None:
             else:
                 Attention.upsert_daily(room_id, target_date, attention)
         except Exception as exc:
-            logger.exception("[Attention] room_id=%s phase=%s 处理失败: %s", room_id, phase, type(exc).__name__, exc_info=False)
+            logger.error("[Worker] task=attention room_id=%s phase=%s 处理失败 error_type=%s", room_id, phase, type(exc).__name__)
         finally:
             runtime_state.ATTENTION_QUEUE.task_done()
 
@@ -260,9 +269,10 @@ async def daily_attention_worker() -> None:
         try:
             if target_date != _now().date():
                 continue
-            attention = await bilibili_gateway.refresh_room_attention(room_id)
-            if attention is not None:
-                Attention.upsert_daily(room_id, target_date, attention)
+            with _isolate_job("daily_attention", room_id):
+                attention = await bilibili_gateway.refresh_room_attention(room_id)
+                if attention is not None:
+                    Attention.upsert_daily(room_id, target_date, attention)
         finally:
             runtime_state.DAILY_ATTENTION_QUEUE.task_done()
 
@@ -275,22 +285,24 @@ async def guard_fans_worker() -> None:
             if uid is None:
                 logger.warning("[Guard/Fans] room_id=%s 未找到 uid，跳过", room_id)
                 continue
-            guard_values = await bilibili_gateway.fetch_guard_counts(uid, room_id)
-            if guard_values is not None:
-                guard_1, guard_2, guard_3 = guard_values
-                runtime_state.GUARD_COUNTS[room_id] = {"guard_1": guard_1, "guard_2": guard_2, "guard_3": guard_3}
-                if session_id and phase == "start":
-                    LiveSession.update_start_counts(session_id, guard_1=guard_1, guard_2=guard_2, guard_3=guard_3)
-                elif session_id and phase == "end":
-                    LiveSession.update_end_counts(session_id, guard_1=guard_1, guard_2=guard_2, guard_3=guard_3)
+            with _isolate_job("guard_snapshot", room_id):
+                guard_values = await bilibili_gateway.fetch_guard_counts(uid, room_id)
+                if guard_values is not None:
+                    guard_1, guard_2, guard_3 = guard_values
+                    runtime_state.GUARD_COUNTS[room_id] = {"guard_1": guard_1, "guard_2": guard_2, "guard_3": guard_3}
+                    if session_id and phase == "start":
+                        LiveSession.update_start_counts(session_id, guard_1=guard_1, guard_2=guard_2, guard_3=guard_3)
+                    elif session_id and phase == "end":
+                        LiveSession.update_end_counts(session_id, guard_1=guard_1, guard_2=guard_2, guard_3=guard_3)
             await asyncio.sleep(1.0)
-            fans = await bilibili_gateway.fetch_fans_count(uid, room_id)
-            if fans is not None:
-                runtime_state.FANS_COUNT[room_id] = fans
-                if session_id and phase == "start":
-                    LiveSession.update_start_counts(session_id, fans_count=fans)
-                elif session_id and phase == "end":
-                    LiveSession.update_end_counts(session_id, fans_count=fans)
+            with _isolate_job("fans_snapshot", room_id):
+                fans = await bilibili_gateway.fetch_fans_count(uid, room_id)
+                if fans is not None:
+                    runtime_state.FANS_COUNT[room_id] = fans
+                    if session_id and phase == "start":
+                        LiveSession.update_start_counts(session_id, fans_count=fans)
+                    elif session_id and phase == "end":
+                        LiveSession.update_end_counts(session_id, fans_count=fans)
             await asyncio.sleep(1.0)
         finally:
             runtime_state.GUARD_FANS_QUEUE.task_done()
@@ -304,10 +316,11 @@ async def daily_guard_worker() -> None:
             if uid is None:
                 logger.warning("[Guard] room_id=%s 未找到 uid，跳过每日快照", room_id)
                 continue
-            values = await bilibili_gateway.fetch_guard_counts(uid, room_id)
-            if values is not None:
-                runtime_state.GUARD_COUNTS[room_id] = dict(zip(("guard_1", "guard_2", "guard_3"), values))
-                Attention.upsert_daily_guards(room_id, target_date, values)
+            with _isolate_job("daily_guard", room_id):
+                values = await bilibili_gateway.fetch_guard_counts(uid, room_id)
+                if values is not None:
+                    runtime_state.GUARD_COUNTS[room_id] = dict(zip(("guard_1", "guard_2", "guard_3"), values))
+                    Attention.upsert_daily_guards(room_id, target_date, values)
             await asyncio.sleep(1.0)
         finally:
             runtime_state.DAILY_GUARD_QUEUE.task_done()
@@ -321,10 +334,11 @@ async def daily_fans_worker() -> None:
             if uid is None:
                 logger.warning("[Fans] room_id=%s 未找到 uid，跳过每日快照", room_id)
                 continue
-            fans = await bilibili_gateway.fetch_fans_count(uid, room_id)
-            if fans is not None:
-                runtime_state.FANS_COUNT[room_id] = fans
-                Attention.upsert_daily_fans(room_id, target_date, fans)
+            with _isolate_job("daily_fans", room_id):
+                fans = await bilibili_gateway.fetch_fans_count(uid, room_id)
+                if fans is not None:
+                    runtime_state.FANS_COUNT[room_id] = fans
+                    Attention.upsert_daily_fans(room_id, target_date, fans)
             await asyncio.sleep(1.0)
         finally:
             runtime_state.DAILY_FANS_QUEUE.task_done()
@@ -333,21 +347,26 @@ async def daily_fans_worker() -> None:
 async def danmaku_flush_scheduler() -> None:
     while True:
         await asyncio.sleep(60)
-        LiveSession.checkpoint_live_observations()
-        retry_failed_buckets()
+        with _isolate_job("live_observation_checkpoint"):
+            LiveSession.checkpoint_live_observations()
+        with _isolate_job("bucket_retry"):
+            retry_failed_buckets()
         now = _now()
-        for room, session_id in tuple(runtime_state.CURRENT_SESSIONS.items()):
-            if runtime_state.LAST_STATUS.get(room) == 1 and runtime_state.event_session(room) == session_id:
-                checkpoint_session(session_id, now)
+        for room_id, session_id in tuple(runtime_state.CURRENT_SESSIONS.items()):
+            if runtime_state.LAST_STATUS.get(room_id) == 1 and runtime_state.event_session(room_id) == session_id:
+                with _isolate_job("session_checkpoint", room_id):
+                    checkpoint_session(session_id, now)
         for room_id in tuple(runtime_state.DANMAKU_PENDING):
-            flush_pending_danmaku_for_room(room_id, runtime_state.CURRENT_SESSIONS.get(room_id))
+            with _isolate_job("danmaku_flush", room_id):
+                flush_pending_danmaku_for_room(room_id, runtime_state.CURRENT_SESSIONS.get(room_id))
 
 
 async def refresh_attention_scheduler() -> None:
     while True:
         logger.info("[RoomInfo] 开始粉丝数刷新任务")
         for room_id in room_config.get_room_ids():
-            await bilibili_gateway.fetch_room_info_and_update(room_id, update_uid=False)
+            with _isolate_job("attention_refresh", room_id):
+                await bilibili_gateway.fetch_room_info_and_update(room_id, update_uid=False)
             await asyncio.sleep(0.3)
         logger.info("[RoomInfo] 本轮粉丝数刷新任务完成")
         await asyncio.sleep(3 * 3600)
@@ -398,10 +417,11 @@ async def concurrency_poll_scheduler() -> None:
             session_id = runtime_state.event_session(room_id)
             if uid is None or session_id is None:
                 continue
-            count = await bilibili_gateway.fetch_contribution_count(uid, room_id)
-            if (count is not None and runtime_state.event_session(room_id) == session_id
-                    and runtime_state.LAST_STATUS.get(room_id, 0) == 1):
-                update_concurrency_cache(room_id, session_id, count)
+            with _isolate_job("concurrency_poll", room_id):
+                count = await bilibili_gateway.fetch_contribution_count(uid, room_id)
+                if (count is not None and runtime_state.event_session(room_id) == session_id
+                        and runtime_state.LAST_STATUS.get(room_id, 0) == 1):
+                    update_concurrency_cache(room_id, session_id, count)
             await asyncio.sleep(0.1)
         await asyncio.sleep(15)
 
@@ -527,7 +547,7 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
 
     locked_until = runtime_state.LOCKED_ROOM_UNTIL.get(room_id)
     if locked_until is not None:
-        if now.timestamp() < locked_until:
+        if now.replace(tzinfo=runtime_state.SHANGHAI).timestamp() < locked_until:
             return True
         runtime_state.LOCKED_ROOM_UNTIL.pop(room_id, None)
     status = int(info["live_status"])

@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import json
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -471,28 +472,70 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
     asyncio.run(scenario())
 
 
-def test_ws_event_buffer_expires_idle_rooms_and_bounds_each_room(monkeypatch):
+def test_ws_event_buffer_expires_idle_rooms_and_bounds_each_room(monkeypatch, caplog):
     from app import DanmakuCounts, ws_event_buffer
 
     now = [0.0]
     monkeypatch.setattr(ws_event_buffer, "monotonic", lambda: now[0])
-    monkeypatch.setattr(ws_event_buffer, "ROOM_LIMIT", 2)
+    limit = ws_event_buffer.ROOM_LIMIT
 
     async def scenario():
         buffer = ws_event_buffer.RoomEventBuffer()
         start = datetime.datetime(2026, 12, 1)
-        for uid in (1, 2, 3):
+        for uid in range(1, limit + 2):
             buffer.add(10, start, DanmakuCounts(total=1), uid)
-        assert [e[3] for e in buffer.events] == [2, 3]
-        now[0] = 29
-        buffer.add(10, start, DanmakuCounts(total=1), 4)
-        # Run the same timer callback without waiting 30 real seconds.
-        now[0] = 30
+        assert len(buffer.events) == limit and buffer.events[0][3] == 2
+        now[0] = ws_event_buffer.WINDOW_SECONDS - 1
+        buffer.add(10, start, DanmakuCounts(total=1), limit + 2)
+        now[0] = ws_event_buffer.WINDOW_SECONDS
         buffer.timer.cancel()
         buffer._expire()
-        assert [e[3] for e in buffer.events] == [4]
-        now[0] = 59
+        assert [e[3] for e in buffer.events] == [limit + 2]
+        now[0] = 2 * ws_event_buffer.WINDOW_SECONDS - 1
         buffer.finish()
         assert not buffer.events and buffer.timer is None
 
     asyncio.run(scenario())
+    assert caplog.text.count(f"room_id=10 limit={limit}") == 1
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires changing the process timezone")
+def test_ws_replay_uses_shanghai_time_under_utc_host(monkeypatch):
+    from app.live_startup import reported_start
+
+    room = 10
+    start = datetime.datetime(2026, 11, 15, 21, 11, 9)
+    ts = 1794748269
+    runtime_state.CURRENT_SESSIONS[room] = room
+    runtime_state.await_live_segment(room)
+    metrics_runtime.start_session(room, room, start)
+    replayed = []
+    monkeypatch.setattr(event_ingestion, "queue_opening_payments", lambda _, groups: replayed.extend(groups.values()))
+    handler = event_ingestion.MyHandler()
+    client = SimpleNamespace(room_id=room)
+    monkeypatch.setattr(handler, "_record_payment_metrics", lambda *args, **kwargs: None)
+    monkeypatch.setattr(event_ingestion, "record_whale_revenue", lambda *args: None)
+    monkeypatch.setattr(event_ingestion.RoomStatsMonthly, "add_amounts", lambda *args, **kwargs: None)
+
+    try:
+        with monkeypatch.context() as utc:
+            utc.setenv("TZ", "UTC")
+            time.tzset()
+            before = datetime.datetime.now(runtime_state.SHANGHAI).replace(tzinfo=None)
+            assert before <= monitoring_jobs._now() <= datetime.datetime.now(runtime_state.SHANGHAI).replace(tzinfo=None)
+            now = start + datetime.timedelta(seconds=45)
+            assert reported_start({"live_time": ts}, now) == start
+            assert reported_start({"live_time": str(start)}, now) == start
+            for uid, timestamp_ms in ((1, ts * 1000), (2, (ts + 47) * 1000 + 1)):
+                handler._on_gift(client, SimpleNamespace(
+                    gift_name="gift", uid=uid, uname="viewer", num=1, timestamp=timestamp_ms,
+                    coin_type="gold", total_price=1000, total_coin=1000, is_blind_box=False,
+                ))
+            event_ingestion.release_ws_buffer(room, start, now)
+    finally:
+        time.tzset()
+
+    group, = replayed
+    assert group.amounts == {"gift": 1.0}
+    assert group.last_event == start
+    assert group.uids == {1}

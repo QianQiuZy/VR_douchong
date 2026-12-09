@@ -13,7 +13,7 @@ from . import config
 from .live_client import AuthenticatedLiveClient
 from .ws_event_buffer import RoomEventBuffer
 
-# Entry timestamps use Shanghai time explicitly, independently of the host TZ.
+# Collector event and live-status timestamps use Shanghai wall time.
 SHANGHAI = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Shanghai")
 DEFAULT_ROOMS_JSON_PATH = config.DEFAULT_CONFIG_DIR / "rooms.json"
 ROOMS_JSON_PATH = str(config.ROOMS_JSON_PATH)

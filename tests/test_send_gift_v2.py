@@ -126,8 +126,8 @@ def test_send_gift_v2_handler_persists_every_blind_box_record(monkeypatch: pytes
         uname="viewer",
         blind=BlindGift(original_gift_id=1, original_gift_name="box"),
         gift=[
-            GiftData(gift_id=101, gift_name="first", num=2, price=100, total_coin=100),
-            GiftData(gift_id=202, gift_name="second", num=3, price=200, total_coin=200),
+            GiftData(gift_id=101, gift_name="first", num=2, price=100, total_coin=100, coin_type="gold"),
+            GiftData(gift_id=202, gift_name="second", num=3, price=200, total_coin=200, coin_type="gold"),
         ],
     )
     command = {

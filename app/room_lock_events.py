@@ -37,8 +37,8 @@ def handle_warning(
     try:
         room_id = int(command["roomid"])
         event_time = datetime.datetime.fromtimestamp(
-            int(command["send_time"]) // 1000, tz=datetime.timezone.utc
-        ).astimezone().replace(tzinfo=None)
+            int(command["send_time"]) // 1000, tz=runtime_state.SHANGHAI
+        ).replace(tzinfo=None)
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         logger.warning("[LiveWarning] invalid event room_id=%s", client.room_id)
         return
@@ -73,11 +73,9 @@ def handle_room_lock(
     try:
         room_id = int(command["room_id"])
         end_time = datetime.datetime.fromtimestamp(
-            int(command["send_time"]) // 1000, tz=datetime.timezone.utc
-        ).astimezone().replace(tzinfo=None)
-        expires = datetime.datetime.fromisoformat(str(command["expire"])).replace(
-            tzinfo=datetime.timezone(datetime.timedelta(hours=8))
-        ).astimezone().replace(tzinfo=None)
+            int(command["send_time"]) // 1000, tz=runtime_state.SHANGHAI
+        ).replace(tzinfo=None)
+        expires = datetime.datetime.fromisoformat(str(command["expire"])).replace(tzinfo=None)
         if room_id != client.room_id or expires <= end_time:
             return
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
@@ -100,7 +98,7 @@ def handle_room_lock(
             raise RuntimeError("room lock lifecycle dependencies are not configured")
         if not _invalidate_duration(room_id, session_id, end_time):
             return
-    runtime_state.LOCKED_ROOM_UNTIL[room_id] = int(expires.timestamp())
+    runtime_state.LOCKED_ROOM_UNTIL[room_id] = int(expires.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
     runtime_state.take_ws_buffer(room_id)
     runtime_state.await_live_segment(room_id)
     runtime_state.FORCED_OFFLINE_AT[room_id] = end_time
@@ -121,8 +119,8 @@ def handle_cut_off(
     try:
         room_id = int(command["room_id"])
         end_time = datetime.datetime.fromtimestamp(
-            int(command["send_time"]) // 1000, tz=datetime.timezone.utc
-        ).astimezone().replace(tzinfo=None)
+            int(command["send_time"]) // 1000, tz=runtime_state.SHANGHAI
+        ).replace(tzinfo=None)
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         logger.warning("[CutOff] invalid event room_id=%s", client.room_id)
         return

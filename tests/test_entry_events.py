@@ -250,47 +250,56 @@ def test_background_worker_retries_and_drains_queue(monitor, entry_db, monkeypat
 
 
 def test_runtime_stops_entry_worker_before_shutdown_drain(monitor, monkeypatch):
-    state = {"started": False, "stopped": False, "flushed": False}
-    original_gather = asyncio.gather
+    started = set()
+    stopped = set()
+    ready = asyncio.Event()
+    flushed = []
 
-    async def worker():
-        state["started"] = True
-        try:
-            await asyncio.Event().wait()
-        finally:
-            state["stopped"] = True
+    def track(name):
+        async def worker():
+            started.add(name)
+            if started == {"entry", "daily_fans"}:
+                ready.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.add(name)
+        return worker
 
     async def flush():
-        assert state["started"] and state["stopped"]
-        state["flushed"] = True
+        assert stopped == started == {"entry", "daily_fans"}
+        flushed.append(True)
 
-    async def ready():
-        pass
-
-    async def fail_runtime(*jobs, **kwargs):
-        if kwargs.get("return_exceptions"):
-            return await original_gather(*jobs, **kwargs)
-        # No network/other collectors are run in this lifecycle test.
-        for job in jobs:
-            if not isinstance(job, asyncio.Task):
-                job.close()
-        await asyncio.sleep(0)
+    async def fail_runtime():
+        await ready.wait()
         raise RuntimeError("synthetic collector failure")
 
-    monkeypatch.setattr(monitor, "worker", worker)
+    async def idle(*_):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(monitor, "worker", track("entry"))
     monkeypatch.setattr(monitor, "flush", flush)
+    monkeypatch.setattr(monitor, "reload_scheduler", idle)
     monkeypatch.setattr(bootstrap, "init_room_info", lambda: None)
     monkeypatch.setattr(bootstrap, "init_session", lambda: None)
+    monkeypatch.setattr(bootstrap, "load_opening_payments", lambda: None)
+    monkeypatch.setattr(bootstrap, "_run_clients_and_attention", idle)
+    monkeypatch.setattr(bootstrap, "pool_status_scheduler", idle)
+    monkeypatch.setattr(bootstrap, "monthly_reset_scheduler", fail_runtime)
     monkeypatch.setattr(bootstrap, "_flush_active_metrics", lambda *_: None)
-    monkeypatch.setattr(
-        bootstrap.monitoring_jobs, "init_uids_and_attention_once", ready
-    )
+    monkeypatch.setattr(bootstrap.danmaku_recovery, "retry_scheduler", idle)
+    monkeypatch.setattr(bootstrap.monitoring_jobs, "daily_fans_worker", track("daily_fans"))
+    for name in (
+        "reconnect_scheduler", "attention_daily_scheduler", "guard_daily_scheduler", "fans_daily_scheduler",
+        "guard_fans_worker", "daily_guard_worker", "guard_fans_refresh_scheduler", "bili_ticket_scheduler",
+        "danmaku_flush_scheduler", "concurrency_poll_scheduler",
+    ):
+        monkeypatch.setattr(bootstrap.monitoring_jobs, name, idle)
     monkeypatch.setattr(runtime_state, "MAIN_LOOP", None)
     monkeypatch.setattr(runtime_state, "aiohttp_session", None)
-    monkeypatch.setattr(bootstrap.asyncio, "gather", fail_runtime)
     with pytest.raises(RuntimeError, match="synthetic collector failure"):
-        asyncio.run(bootstrap.main())
-    assert state["flushed"]
+        asyncio.run(asyncio.wait_for(bootstrap.main(), timeout=2))
+    assert flushed == [True]
 
 
 def test_deployed_list_path_follows_env_file_directory(tmp_path):

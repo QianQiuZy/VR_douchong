@@ -9,8 +9,9 @@ from time import monotonic
 
 from . import DanmakuCounts
 
-WINDOW_SECONDS = 30
+WINDOW_SECONDS = 60
 ROOM_LIMIT = 2048
+FUTURE_TOLERANCE = datetime.timedelta(seconds=2)
 logger = logging.getLogger(__name__)
 
 

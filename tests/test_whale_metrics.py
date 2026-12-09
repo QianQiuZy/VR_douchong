@@ -250,6 +250,7 @@ def test_gift_records_blind_box_actual_price_once(monkeypatch) -> None:
     event_ingestion.MyHandler().__getattribute__("_on_gift")(
         client,
         SimpleNamespace(
+            coin_type="gold",
             total_price=2000,
             total_coin=1000,
             gift_name="blind-box",

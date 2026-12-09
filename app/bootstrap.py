@@ -49,7 +49,7 @@ SESSION_ARCHIVE_DRAIN_TIMEOUT_SECONDS = 120
 
 # ------------------ time helpers ------------------ #
 def _now() -> datetime.datetime:
-    return datetime.datetime.now().astimezone().replace(tzinfo=None)
+    return event_ingestion.now_local()
 
 
 async def _sleep_until(target: datetime.datetime) -> None:
@@ -278,31 +278,28 @@ async def main() -> None:
     entry_worker = asyncio.create_task(event_ingestion.entry_monitor.worker(), name="entry-writer")
     connections = asyncio.create_task(_run_clients_and_attention(attention_ready), name="startup-connections")
 
-    flush_worker = asyncio.create_task(monitoring_jobs.danmaku_flush_scheduler())
-    recovery_worker = asyncio.create_task(danmaku_recovery.retry_scheduler())
+    jobs = (
+        monthly_reset_scheduler(),
+        monitoring_jobs.reconnect_scheduler(),  # 每日 6:00 全量重连
+        monitoring_jobs.attention_daily_scheduler(),
+        monitoring_jobs.guard_daily_scheduler(),
+        monitoring_jobs.fans_daily_scheduler(),
+        monitoring_jobs.guard_fans_worker(),
+        monitoring_jobs.daily_guard_worker(),
+        monitoring_jobs.daily_fans_worker(),
+        monitoring_jobs.guard_fans_refresh_scheduler(),
+        monitoring_jobs.bili_ticket_scheduler(),
+        monitoring_jobs.danmaku_flush_scheduler(),
+        danmaku_recovery.retry_scheduler(),
+        monitoring_jobs.concurrency_poll_scheduler(),
+        pool_status_scheduler(),
+        event_ingestion.entry_monitor.reload_scheduler(),
+    )
+    workers = [entry_worker, connections, *(asyncio.create_task(job) for job in jobs)]
     try:
-        await asyncio.gather(
-            connections,
-            monthly_reset_scheduler(),
-            monitoring_jobs.reconnect_scheduler(),  # 每日 6:00 全量重连
-            monitoring_jobs.attention_daily_scheduler(),
-            monitoring_jobs.guard_daily_scheduler(),
-            monitoring_jobs.fans_daily_scheduler(),
-            monitoring_jobs.guard_fans_worker(),  # 守护 + 粉丝团队列 worker
-            monitoring_jobs.daily_guard_worker(),
-            monitoring_jobs.daily_fans_worker(),
-            monitoring_jobs.guard_fans_refresh_scheduler(),  # 未开播房间每小时刷新守护 + 粉丝团
-            monitoring_jobs.bili_ticket_scheduler(),  # 每日 5:00 刷新 bili_ticket
-            flush_worker, recovery_worker,
-            monitoring_jobs.concurrency_poll_scheduler(),  # 开播房间每 15 秒轮询同接
-            pool_status_scheduler(),
-            event_ingestion.entry_monitor.reload_scheduler(),
-            entry_worker,
-        )
+        await asyncio.gather(*workers)
     finally:
-        # gather does not cancel siblings when one job raises. Stop the writer
-        # before the final drain so the same mutable batch cannot be saved twice.
-        workers = (entry_worker, connections, flush_worker, recovery_worker)
+        # An unexpected exit must stop all workers before draining shared state.
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
