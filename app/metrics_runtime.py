@@ -140,20 +140,26 @@ def start_session(session_id: int, room_id: int, start_time: datetime.datetime) 
         )
 
 
-def restore_session(session_id: int, room_id: int, start_time: datetime.datetime) -> None:
+def restore_session(session_id: int, room_id: int, start_time: datetime.datetime,
+                    *, now: datetime.datetime | None = None) -> None:
     """Restore absolute bucket totals once, before accepting events for an open session."""
     with _lock:
         if session_id in _buckets:
             return
         bucket = _Bucket(session_id, room_id, start_time.strftime("%Y%m"), 0, start_time)
+        restored_at = now or datetime.datetime.now(runtime_state.SHANGHAI).replace(tzinfo=None)
+        if runtime_state.LAST_LIVE_OBSERVATIONS.get(session_id, restored_at) > restored_at:
+            runtime_state.LAST_LIVE_OBSERVATIONS[session_id] = restored_at
         latest, total, samples, maximum, payers = read_open_metrics(
-            LiveSession15mStats, LiveSession, session_id, room_id if room_id in _opening_payments else None
+            LiveSession15mStats, LiveSession, session_id, room_id if room_id in _opening_payments else None,
+            restored_at=restored_at,
         )
         if latest is not None:
             row, subtotal, included_token = latest
             # Pre-upgrade rows lack a poll checkpoint. Only metric-bearing
             # intervals are considered here (danmaku-only rows have a scheduled end).
-            runtime_state.LAST_LIVE_OBSERVATIONS.setdefault(session_id, row.end_time)
+            observed_end = min(row.end_time, restored_at)
+            runtime_state.LAST_LIVE_OBSERVATIONS.setdefault(session_id, observed_end)
             saved = _Bucket(
                 session_id, room_id, row.month, row.bucket_index, row.start_time,
                 gift=row.gift, guard=row.guard, super_chat=row.super_chat,
@@ -162,7 +168,7 @@ def restore_session(session_id: int, room_id: int, start_time: datetime.datetime
                 max_concurrency=row.max_concurrency or 0, payer_count=row.payer_count,
                 included_payment_token=included_token,
             )
-            bucket = saved if row.end_time < saved.end_time else _new_bucket(saved)
+            bucket = saved if observed_end < saved.end_time else _new_bucket(saved)
         restore_session_payers(session_id, bucket.bucket_index, payers)
         runtime_state.CONCURRENCY_CACHE[room_id] = {
             "session_id": session_id, "total": total, "samples": samples, "max": maximum,
@@ -218,7 +224,7 @@ def _flush(bucket: _Bucket, end_time: datetime.datetime) -> bool:
         month=bucket.month,
         bucket_index=bucket.bucket_index,
         start_time=bucket.start_time,
-        end_time=end_time,
+        end_time=max(bucket.start_time, end_time),
         gift=bucket.gift,
         guard=bucket.guard,
         super_chat=bucket.super_chat,

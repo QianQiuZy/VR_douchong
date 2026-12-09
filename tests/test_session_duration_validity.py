@@ -757,7 +757,7 @@ def test_startup_inventory_reconciles_explicit_offline_at_last_observation(durat
     assert runtime_state.event_session(ROOM) is None
     client = SimpleNamespace(room_id=ROOM)
     handler = MyHandler()
-    assert handler._resolve_session(client, None, last_seen) is None
+    assert handler._event_target(ROOM, last_seen) is None
     captured = Mock()
     monkeypatch.setattr(event_ingestion, "persist_payment", captured)
     for method in ("add_values_by_id", "add_values_by_room_open", "find_open_session"):

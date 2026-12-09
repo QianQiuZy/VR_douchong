@@ -548,7 +548,7 @@ def _restore_offline_room(room_id: int, now: datetime.datetime) -> None:
     open_session = LiveSession.find_open_session(room_id, strict=True)
     if open_session is not None:
         sid, original = open_session
-        restore_session(sid, room_id, original)
+        restore_session(sid, room_id, original, now=now)
         runtime_state.CURRENT_SESSIONS[room_id] = sid
         ended = runtime_state.PENDING_SESSION_ENDS.get(room_id)
         if ended is None:
@@ -601,7 +601,7 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             changed = False
             open_session = None if pending else LiveSession.find_open_session(room_id, strict=True)
         if open_session and not changed:
-            restore_session(open_session[0], room_id, open_session[1])
+            restore_session(open_session[0], room_id, open_session[1], now=now)
             runtime_state.CURRENT_SESSIONS[room_id] = open_session[0]
         forced_end = runtime_state.FORCED_OFFLINE_AT.get(room_id)
         if forced_end is not None and start <= forced_end:

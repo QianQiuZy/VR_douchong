@@ -8,6 +8,7 @@ import pytest
 
 from app import (
     bootstrap,
+    config,
     event_ingestion,
     metrics_runtime,
     monitoring_jobs,
@@ -175,6 +176,26 @@ def test_pending_danmaku_flush_updates_parent_and_15m_bucket(monkeypatch):
     runtime_state.LAST_STATUS.pop(301, None)
 
 
+@pytest.mark.parametrize("running_writer", [False, True])
+def test_danmaku_waits_for_lifecycle_to_restore_the_session(monkeypatch, running_writer):
+    from unittest.mock import Mock
+    from app.models import LiveSession
+
+    room = 39811
+    lookup = Mock(side_effect=AssertionError("synchronous session lookup from WebSocket callback"))
+    monkeypatch.setattr(LiveSession, "find_open_session", lookup)
+    monkeypatch.setattr(event_ingestion.payment_writer, "writer", object() if running_writer else None)
+    monkeypatch.setitem(runtime_state.LAST_STATUS, room, 1)
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    event_ingestion.MyHandler()._on_danmaku(
+        SimpleNamespace(room_id=room), SimpleNamespace(timestamp=1_798_732_799, uid=5)
+    )
+    batch = runtime_state.DANMAKU_PENDING[room]
+    assert sum(counts.total for counts in batch.monthly.values()) == 1
+    assert not batch.sessions and not batch.buckets
+    lookup.assert_not_called()
+
+
 def test_danmaku_monthly_counts_follow_event_calendar_month(monkeypatch):
     monthly_writes: list[tuple[int, str, _DanmakuCountView]] = []
     parent_writes: list[_DanmakuCountView] = []
@@ -277,7 +298,7 @@ def test_sigterm_drains_active_collector_in_child_process():
         bootstrap.main = collector
         asyncio.run(bootstrap._run_collector())
     """)
-    result = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True,
+    result = subprocess.run([sys.executable, "-c", script], cwd=config.PROJECT_ROOT, text=True, capture_output=True,
                             timeout=30, check=True)
     assert "drained" in result.stdout.splitlines()
 

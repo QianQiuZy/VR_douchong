@@ -16,8 +16,8 @@ from uuid import uuid4
 from redis import RedisError
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 
-from . import DanmakuBucketTarget
-from .danmaku_recovery import connect_journal, journal_path
+from . import DanmakuBucketTarget, collection_journal, config
+from .collection_journal import PAYMENT_INSERT, connect_journal, journal_path, prepare_payments
 from .repositories.payments import Payment, persist_payment
 
 logger = logging.getLogger(__name__)
@@ -45,22 +45,20 @@ def _decode(body):
     return Payment(**values)
 
 
-def _open():
+def _open(*, timeout=5):
     path = journal_path()
     path.touch(mode=0o600, exist_ok=True)
-    return connect_journal(path)
+    return connect_journal(path, timeout=timeout)
 
 
 def _store(entries):
-    with closing(_open()) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS payment_work ("
-                   "seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, event TEXT NOT NULL)")
-        db.executemany("INSERT INTO payment_work(id,event) VALUES (?,?) ON CONFLICT(id) DO NOTHING",
-                       [(ident, _encode(event)) for ident, event in entries])
+    with closing(_open(timeout=0.1)) as db, db:
+        prepare_payments(db)
+        db.executemany(PAYMENT_INSERT, [(ident, _encode(event)) for ident, event in entries])
 
 
 def _delete(ident):
-    with closing(_open()) as db, db:
+    with closing(_open(timeout=0.1)) as db, db:
         db.execute("DELETE FROM payment_work WHERE id=?", (ident,))
 
 
@@ -97,16 +95,16 @@ class PaymentWriter:
         self.journal = ThreadPoolExecutor(max_workers=1, thread_name_prefix="payment-journal")
         self.workers = []
         self.submissions = set()
-        self.unjournaled = {}
-        self.direct_pending = 0
+        self._unconfirmed = {}
         self.pending = Counter()
-        self._closing = False
+        self.closing = asyncio.Event()
         self._journal_fallback = asyncio.Event()
 
     async def _io(self, executor, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(executor, partial(fn, *args))
 
     async def start(self):
+        await self._io(self.journal, collection_journal.restore_handoff)
         for ident, event in await self._io(self.journal, _load):
             index = event.room_id % len(self.queues)
             self.pending[event.room_id] += 1
@@ -116,34 +114,30 @@ class PaymentWriter:
     async def submit(self, events):
         await asyncio.shield(self.submit_later(events))
 
-    async def _submit(self, events):
-        if not events:
+    async def _submit(self, work):
+        if not work:
             return
-        room = events[0].room_id
+        room = work[0][1].room_id
         index = room % len(self.queues)
         async with self.admission[index]:
-            for group in batched(events, min(32, self._capacity)):
+            for group in batched(work, min(32, self._capacity)):
                 entries = []
                 reserved = 0
                 try:
-                    for event in group:
-                        if not self._closing:
+                    for ident, event in group:
+                        if not self.closing.is_set():
                             await self.slots[index].acquire()
                             reserved += 1
                         self.pending[event.room_id] += 1
-                        entries.append((uuid4().hex, event))
+                        entries.append((ident, event))
                     delay = 0.1
-                    while True:
+                    while not self._journal_fallback.is_set():
                         try:
                             await self._io(self.journal, _store, entries)
+                            for ident, _ in entries:
+                                self._unconfirmed.pop(ident)
                             break
                         except (OSError, sqlite3.Error) as exc:
-                            if self._journal_fallback.is_set():
-                                logger.error("[Payment] SQLite 不可写，停机时尝试直接入账 room_id=%s events=%s",
-                                             room, len(entries))
-                                self.direct_pending += len(entries)
-                                entries = [(None, event) for _, event in entries]
-                                break
                             logger.warning("[Payment] 暂存待重试 room_id=%s error_type=%s",
                                            room, type(exc).__name__)
                             try:
@@ -151,7 +145,8 @@ class PaymentWriter:
                             except TimeoutError:
                                 pass
                             delay = min(5, delay * 2)
-                    self.unjournaled[asyncio.current_task()] -= len(entries)
+                    else:
+                        logger.warning("[Payment] 停机时直接入账 room_id=%s events=%s", room, len(entries))
                     for position, (ident, event) in enumerate(entries):
                         self.queues[index].put_nowait((ident, event, position < reserved))
                 except BaseException:
@@ -161,9 +156,9 @@ class PaymentWriter:
 
     def submit_later(self, events):
         # Only one room submits a frame. Grouping also reduces SQLite commits.
-        task = self.track(self._submit(events))
-        self.unjournaled[task] = len(events)
-        return task
+        work = [(uuid4().hex, event) for event in events]
+        self._unconfirmed.update(work)
+        return self.track(self._submit(work))
 
     def track(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -173,7 +168,6 @@ class PaymentWriter:
 
     def _submission_done(self, task):
         self.submissions.discard(task)
-        self.unjournaled.pop(task, None)
         if not task.cancelled() and task.exception() is not None:
             logger.error("[Payment] 暂存失败 error_type=%s", type(task.exception()).__name__)
 
@@ -188,6 +182,7 @@ class PaymentWriter:
         queue = self.queues[index]
         while True:
             ident, event, release = await queue.get()
+            direct = ident in self._unconfirmed
             try:
                 delay = 0.1
                 stage = "persist"
@@ -195,14 +190,17 @@ class PaymentWriter:
                     try:
                         if stage == "persist":
                             await self._io(self.executor, persist_payment, event)
+                            if direct:
+                                self._unconfirmed.pop(ident)
+                                break
                             stage = "delete"
-                        if ident is not None:
+                        if not self._journal_fallback.is_set():
                             await self._io(self.journal, _delete, ident)
                         break
                     except (DataError, IntegrityError):
                         raise
                     except _RETRYABLE as exc:
-                        if stage == "delete" and self._journal_fallback.is_set():
+                        if stage == "delete" and self.closing.is_set():
                             logger.warning("[Payment] 交易已入账，暂存记录将在重启后清除 work_id=%s", ident)
                             break
                         logger.warning("[Payment] 入账待重试 room_id=%s error_type=%s",
@@ -218,23 +216,23 @@ class PaymentWriter:
             except Exception as exc:
                 error_type = type(exc).__name__
                 logger.error("[Payment] 交易待人工核对 room_id=%s work_id=%s stage=%s error_type=%s",
-                             event.room_id, ident or event.token, stage, error_type)
+                             event.room_id, ident, stage, error_type)
                 try:
-                    if ident is None:
-                        await self._io(self.journal, _store, [(event.token, event)])
-                    await self._io(self.journal, _quarantine, ident or event.token, stage, error_type)
+                    if direct:
+                        await self._io(self.journal, _store, [(ident, event)])
+                        self._unconfirmed.pop(ident)
+                    await self._io(self.journal, _quarantine, ident, stage, error_type)
                 except Exception as quarantine_error:
                     logger.error("[Payment] 隔离失败 room_id=%s work_id=%s 已暂存=%s error_type=%s",
-                                 event.room_id, ident or event.token, ident is not None,
+                                 event.room_id, ident, ident not in self._unconfirmed,
                                  type(quarantine_error).__name__)
             finally:
-                if ident is None:
-                    self.direct_pending -= 1
                 queue.task_done()
                 self._finished(index, event.room_id, release)
 
-    async def close(self, timeout=10, *, journal_timeout=6):
-        self._closing = True
+    async def close(self, timeout=config.PAYMENT_DRAIN_TIMEOUT_SECONDS, *,
+                    journal_timeout=config.JOURNAL_SHUTDOWN_TIMEOUT_SECONDS):
+        self.closing.set()
         # A stalled database can fill a shard. Wake the one submitter holding its
         # admission lock so all accepted work can reach SQLite in submission order.
         for slots in self.slots:
@@ -245,15 +243,15 @@ class PaymentWriter:
                 _, pending = await asyncio.wait(tuple(self.submissions), timeout=max(
                     0, deadline - asyncio.get_running_loop().time()))
                 if pending:
+                    self._journal_fallback.set()
                     break
-            self._journal_fallback.set()
             async with asyncio.timeout(timeout):
                 while self.submissions:
                     await asyncio.wait(tuple(self.submissions))
                 await asyncio.gather(*(queue.join() for queue in self.queues))
         except TimeoutError:
             logger.warning("[Payment] 停机排空超时，已暂存的交易下次启动继续处理，未确认持久化 events=%s",
-                           sum(self.unjournaled.values()) + self.direct_pending)
+                           len(self._unconfirmed))
         finally:
             tasks = [*self.submissions, *self.workers]
             for task in tasks:
@@ -261,6 +259,17 @@ class PaymentWriter:
             await asyncio.gather(*tasks, return_exceptions=True)
             self.executor.shutdown(wait=False, cancel_futures=True)
             self.journal.shutdown(wait=False, cancel_futures=True)
+            if self._unconfirmed:
+                # A running SQL commit may still succeed. Both paths retain the same receipt and work IDs.
+                rows = [(None, ident, _encode(event)) for ident, event in self._unconfirmed.items()]
+                try:
+                    await asyncio.to_thread(collection_journal.save_handoff, "payment", rows)
+                except (OSError, sqlite3.Error) as exc:
+                    logger.error("[Payment] 独立停机日志不可写，未确认持久化 events=%s error_type=%s",
+                                 len(rows), type(exc).__name__)
+                else:
+                    logger.warning("[Payment] %s 笔未确认交易已保存在独立停机日志", len(rows))
+                    self._unconfirmed.clear()
 
 
 writer: PaymentWriter | None = None

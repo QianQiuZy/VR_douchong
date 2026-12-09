@@ -114,7 +114,8 @@ ATTENTION_DAILY_ROOM_SLEEP_SECONDS = float(
     os.getenv("ATTENTION_DAILY_ROOM_SLEEP_SECONDS", "1")
 )
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-REDIS_KEY_TTL_SECONDS = get_env_int("REDIS_KEY_TTL_SECONDS", 90 * 24 * 60 * 60)
+PAYMENT_DRAIN_TIMEOUT_SECONDS = get_env_float("PAYMENT_DRAIN_TIMEOUT_SECONDS", 10)
+JOURNAL_SHUTDOWN_TIMEOUT_SECONDS = get_env_float("JOURNAL_SHUTDOWN_TIMEOUT_SECONDS", 6)
 
 # API reads fail closed by default; disabling this is an offline diagnostic mode.
 API_CACHE_ENABLED = os.getenv("API_CACHE_ENABLED", "1").lower() not in {"0", "false", "no"}

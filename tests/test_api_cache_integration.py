@@ -17,7 +17,6 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 import redis
@@ -691,7 +690,7 @@ def test_real_readonly_overlap_audit_includes_orphan_hot_buckets(
     with monkeypatch.context() as old_writer:
         old_writer.setattr(session_15m, "_find_archived_bucket", lambda *_args: None)
         assert LiveSession15mStats.add_danmaku_counts(target, DanmakuCounts(total=2, normal=2))
-    generator = Path("scripts/audit_session_bucket_overlaps.sql").read_text(encoding="utf-8")
+    generator = (config.PROJECT_ROOT / "scripts/audit_session_bucket_overlaps.sql").read_text(encoding="utf-8")
     with engine.connect() as connection:
         connection.exec_driver_sql("START TRANSACTION READ ONLY")
         queries = list(connection.execute(text(generator)).scalars())
@@ -1309,7 +1308,7 @@ metrics.record_concurrency(sid, start + timedelta(seconds=6), 4)
 metrics.checkpoint_session(sid, start + timedelta(seconds=7))
 metrics.load_opening_payments()
 assert not metrics.pending_payment_rooms()
-""", str(sid), str(room), start.isoformat()], env=env, check=True, timeout=30)
+""", str(sid), str(room), start.isoformat()], cwd=config.PROJECT_ROOT, env=env, check=True, timeout=30)
     with factory() as sql:
         for row in (sql.get(LiveSession, sid), sql.get(LiveSession15mStats, (sid, 0)),
                     sql.get(RoomStatsMonthly, (room, start.strftime("%Y%m"))),
@@ -2087,6 +2086,189 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     report = json.loads(gzip.decompress(store.read(month_str(), "/gift/live_sessions", room)))
     assert report["room_id"] == room and report["sessions"][0]["gift"] == float(expected)
     cache.reader.close()
+
+
+@pytest.mark.parametrize("legacy_end", [False, True])
+def test_restart_after_payment_on_danmaku_placeholder(services, monkeypatch, legacy_end):
+    from app import DanmakuCounts, metrics_runtime as metrics
+    from app.repositories import payments, session_15m
+
+    _, _, factory, start = services
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(session_15m, "Session", factory)
+    monkeypatch.setattr(metrics, "_buckets", {})
+    start += datetime.timedelta(hours=12)
+    room, sid = 3_040_000_091, 691
+    with factory.begin() as db:
+        db.add(LiveSession(id=sid, room_id=room, start_time=start, month=month_str(start)))
+    metrics.start_session(sid, room, start)
+    paid_at = start + datetime.timedelta(minutes=1)
+    target = metrics.danmaku_bucket_target(sid, paid_at)
+    assert metrics.record_danmaku(sid, start + datetime.timedelta(seconds=30), DanmakuCounts(total=1, normal=1))
+    for seconds in (60, 45):
+        event = payments.Payment.create(room, start + datetime.timedelta(seconds=seconds), 17, "gift", 5000,
+                                        (f"gift:placeholder-{seconds}",), target=target)
+        assert payments.persist_payment(event)
+    with factory.begin() as db:
+        row = db.get(LiveSession15mStats, (sid, 0))
+        assert (row.end_time, row.gift, row.danmaku_count) == (paid_at, Decimal("10.000"), 1)
+        if legacy_end:
+            row.end_time = target.end_time
+            # A prior collector could already have written an inverted row in the future bucket.
+            db.add(LiveSession15mStats(session_id=sid, room_id=room, month=target.month, bucket_index=1,
+                                       start_time=target.end_time, end_time=paid_at, sample_count=1))
+    metrics._buckets.clear()
+    recovered_at = start + datetime.timedelta(minutes=2)
+    metrics.restore_session(sid, room, start, now=recovered_at)
+    assert metrics.current_bucket_index(sid) == 0
+    assert runtime_state.LAST_LIVE_OBSERVATIONS[sid] == (recovered_at if legacy_end else paid_at)
+    sampled_at = recovered_at + datetime.timedelta(seconds=15)
+    metrics.record_concurrency(sid, sampled_at, 7)
+    metrics.checkpoint_session(sid, sampled_at)
+    with factory() as db:
+        row = db.get(LiveSession15mStats, (sid, 0))
+        assert (row.start_time, row.end_time, row.sample_count, row.gift) == (start, sampled_at, 1, Decimal("10.000"))
+        assert db.query(LiveSession15mStats).filter_by(session_id=sid).count() == (2 if legacy_end else 1)
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_shutdown_preserves_four_rooms_under_a_real_journal_write_lock(services, monkeypatch, tmp_path, lost_ack):
+    import asyncio
+    from contextlib import closing
+    from app import collection_journal, payment_writer
+    from app.repositories import payments
+
+    _, _, factory, start = services
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    rooms = range(3_040_000_100, 3_040_000_104)
+    events = [payments.Payment.create(r, start, 29, "gift", 1000, ("gift:shutdown",)) for r in rooms]
+
+    def commit_without_ack(event):
+        payments.persist_payment(event)
+        raise ConnectionError("lost SQL acknowledgement")
+
+    async def exercise():
+        worker = payment_writer.PaymentWriter()
+        await worker.start()
+        with closing(collection_journal.connect_journal(collection_journal.journal_path())) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            with monkeypatch.context() as fault:
+                if lost_ack:
+                    fault.setattr(payment_writer, "persist_payment", commit_without_ack)
+                for event in events:
+                    worker.submit_later([event])
+                await asyncio.sleep(0)
+                await asyncio.wait_for(worker.close(timeout=2, journal_timeout=0.02), timeout=4)
+        assert payment_writer._load() == []
+        if lost_ack:
+            restarted = payment_writer.PaymentWriter()
+            await restarted.start()
+            assert sum(restarted.pending.values()) == len(events)
+            await restarted.close()
+            assert payment_writer._load() == []
+    asyncio.run(exercise())
+    with factory() as db:
+        assert [db.get(RoomStatsMonthly, (r, month_str(start))).gift for r in rooms] == [Decimal("1.000")] * 4
+
+
+@pytest.mark.parametrize("scenario", ["direct", "older_journal", "lost_sql_ack", "slow_sql", "both_journals_locked"])
+def test_shutdown_keeps_danmaku_order_across_a_locked_journal(services, monkeypatch, tmp_path, scenario):
+    import asyncio
+    import sqlite3
+    from contextlib import ExitStack, closing
+    from app import DanmakuCounts, PendingDanmaku, collection_journal, danmaku_metrics, danmaku_recovery
+    from app.repositories import monthly
+
+    store, _, factory, start = services
+    room = 2**63 + 79
+    month = month_str(start)
+    monkeypatch.setattr(monthly, "Session", factory)
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    monkeypatch.setattr(danmaku_metrics, "PREFIX", store.key("shutdown"))
+    for name, index in (("users", 3), ("ranks", 4)):
+        client = redis.Redis(host="127.0.0.1", port=int(os.environ["VR_CACHE_TEST_REDIS_PORT"]),
+                             db=index, decode_responses=True)
+        monkeypatch.setattr(danmaku_metrics, name, client)
+    monkeypatch.setattr(danmaku_metrics, "_started", start)
+
+    def batch(uid):
+        result = PendingDanmaku()
+        result.add(start, DanmakuCounts(total=1, normal=1), None, uid)
+        return result
+
+    def sql_total():
+        with factory() as db:
+            row = db.get(RoomStatsMonthly, (room, month))
+            return row.danmaku_count if row else 0
+
+    path = collection_journal.journal_path()
+    danmaku_recovery._store_batches({room: batch(51)} if scenario == "older_journal" else {}, True)
+    real_save = RoomStatsMonthly.add_danmaku_counts
+
+    def lost_ack(*args):
+        assert real_save(*args)
+        raise ConnectionError("lost SQL acknowledgement")
+
+    sql_workers = []
+    release_sql = threading.Event()
+
+    def slow_sql(*args):
+        sql_workers.append(threading.current_thread())
+        release_sql.wait(timeout=5)
+        return False
+
+    async def exercise():
+        danmaku_recovery.start_collection()
+        runtime_state.DANMAKU_PENDING[room] = batch(52)
+        if scenario == "both_journals_locked":
+            collection_journal.save_handoff("danmaku", [])
+        with ExitStack() as stack, monkeypatch.context() as fault:
+            lock = stack.enter_context(closing(collection_journal.connect_journal(path)))
+            lock.execute("BEGIN IMMEDIATE")
+            assert danmaku_recovery.schedule_capture(room)
+            runtime_state.DANMAKU_PENDING[room] = batch(53)
+            held = await asyncio.wait_for(danmaku_recovery.stop_collection(timeout=0.02), timeout=2)
+            assert room in held
+            if scenario == "lost_sql_ack":
+                fault.setattr(RoomStatsMonthly, "add_danmaku_counts", lost_ack)
+            if scenario in {"slow_sql", "both_journals_locked"}:
+                fault.setattr(config, "JOURNAL_SHUTDOWN_TIMEOUT_SECONDS", 0.5)
+            if scenario == "slow_sql":
+                fault.setattr(RoomStatsMonthly, "add_danmaku_counts", slow_sql)
+            if scenario == "both_journals_locked":
+                secondary = stack.enter_context(closing(collection_journal.connect_journal(collection_journal.handoff_path())))
+                secondary.execute("BEGIN IMMEDIATE")
+            try:
+                await asyncio.wait_for(asyncio.to_thread(danmaku_recovery.finish_pending, held), timeout=3)
+                if scenario == "slow_sql":
+                    assert sql_workers and sql_workers[0].is_alive()
+                    with closing(sqlite3.connect(collection_journal.handoff_path())) as secondary:
+                        assert secondary.execute("SELECT COUNT(*) FROM handoff").fetchone() == (2,)
+            finally:
+                release_sql.set()
+                for worker in sql_workers:
+                    await asyncio.to_thread(worker.join, 2)
+
+    asyncio.run(exercise())
+    assert sql_total() == {"direct": 2, "both_journals_locked": 2, "older_journal": 0,
+                           "lost_sql_ack": 1, "slow_sql": 0}[scenario]
+    if scenario in {"older_journal", "lost_sql_ack", "slow_sql"}:
+        # Lose the cleanup after the primary import commits. Repeating import must not append twice.
+        with closing(sqlite3.connect(path.with_suffix(".shutdown.sqlite3"))) as secondary:
+            secondary.execute("CREATE TRIGGER keep_rows BEFORE DELETE ON handoff BEGIN SELECT RAISE(ABORT,'busy'); END")
+            with pytest.raises(sqlite3.IntegrityError):
+                collection_journal.restore_handoff()
+            secondary.execute("DROP TRIGGER keep_rows")
+        collection_journal.restore_handoff()
+        collection_journal.restore_handoff()
+    expected = 3 if scenario == "older_journal" else 2
+    for _ in range(2):
+        danmaku_recovery.replay(path, time.monotonic() + 10)
+        assert sql_total() == expected
+        summary = danmaku_metrics.snapshot(f"month:{month}:{room}")
+        assert (int(summary["total"]), int(summary["users"])) == (expected, expected)
 
 
 def test_real_guard_award_projects_both_shares_once_after_redis_ack_loss(services, monkeypatch):

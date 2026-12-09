@@ -6,7 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -23,7 +23,7 @@ from .history import notify_history_change
 from .live_sessions import add_payment_values
 from .live_stats import move_daily_stats
 from .metric_archive import remember, remember_days, remember_legacy_steel, remember_month_payers
-from .session_15m import _find_archived_bucket
+from .session_15m import _find_archived_bucket, has_bucket_metrics
 from .tables import (
     ensure_live_session_15m_stats_archive_table, ensure_room_live_stats_archive_table,
     ensure_sc_archive_table, is_current_month, live_session_table_name, month_range, sc_log_table_exists,
@@ -175,11 +175,12 @@ def _attach(db, event, amounts, session_size, bucket_size):
             **bucket_keys, **amounts, room_id=event.room_id, month=target.month,
             start_time=target.start_time, end_time=end, payer_count=payer_count,
             emoticon_danmaku_count=0, danmaku_user_count=0 if danmaku_metrics.covered(target.start_time) else None,
-        ).on_duplicate_key_update(
-            **{name: getattr(bucket, name) + amount for name, amount in amounts.items()},
-            payer_count=func.greatest(bucket.payer_count, payer_count),
-            end_time=func.greatest(bucket.end_time, end),
-        ))
+        ).on_duplicate_key_update([
+            # MySQL evaluates assignments in order. Inspect the row before adding the first payment.
+            ("end_time", case((has_bucket_metrics(bucket), func.greatest(bucket.end_time, end)), else_=end)),
+            *((name, getattr(bucket, name) + amount) for name, amount in amounts.items()),
+            ("payer_count", func.greatest(bucket.payer_count, payer_count)),
+        ]))
     if archive and bucket_size:
         remember(db, "payer", {f"vr:payer:bucket:{target.session_id}:{target.bucket_index}": bucket_size})
 

@@ -22,14 +22,9 @@ from . import (
     runtime_state,
     ws_metric_sampling,
 )
-from .metrics_runtime import (
-    danmaku_bucket_target,
-    queue_opening_payments,
-    restore_session,
-)
+from .metrics_runtime import danmaku_bucket_target, queue_opening_payments
 from .blivedm.models.web import PopularityRedPocketV2NewMessage
 from .data_types import money, valid_room_id
-from .models import LiveSession
 from .payment_attribution import attribution, upstream_id
 from .repositories.payments import Payment, persist_payment
 from .repositories.entries import save_entries
@@ -399,22 +394,6 @@ class MyHandler(blivedm.BaseHandler):
     def _on_interact_word_v2(self, client, message) -> None:
         entry_monitor.receive(client, message)
 
-    def _resolve_session(self, client, session_id: int | None, event_time: datetime.datetime) -> int | None:
-        if client.room_id in runtime_state.SESSION_ATTRIBUTION_PAUSED:
-            return None
-        if session_id is not None:
-            return session_id
-        room_id = client.room_id
-        if room_id is None:
-            return None
-        open_session = LiveSession.find_open_session(room_id)
-        if open_session is None:
-            return None
-        resolved_id, start_time = open_session
-        restore_session(resolved_id, room_id, start_time or event_time)
-        runtime_state.CURRENT_SESSIONS[room_id] = resolved_id
-        return resolved_id
-
     def _event_target(self, room, event_time):
         session_id = runtime_state.event_session(room)
         if session_id is None or room in runtime_state.WS_EVENT_BUFFERS:
@@ -468,7 +447,10 @@ class MyHandler(blivedm.BaseHandler):
             return
 
         async def deferred():
-            await asyncio.sleep(3)
+            try:
+                await asyncio.wait_for(writer.closing.wait(), timeout=3)
+            except TimeoutError:
+                pass
             write()
 
         writer.track(deferred())
@@ -509,9 +491,6 @@ class MyHandler(blivedm.BaseHandler):
                 return
             session_id = runtime_state.event_session(room_id)
             target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
-            if target is None and payment_writer.writer is None:
-                session_id = self._resolve_session(client, None, event_time)
-                target = danmaku_bucket_target(session_id, event_time) if session_id is not None else None
             pending = runtime_state.DANMAKU_PENDING.setdefault(room_id, PendingDanmaku())
             pending.add(event_time, counts, target, max(uid, 0))
         except Exception as exc:

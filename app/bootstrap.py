@@ -24,7 +24,6 @@ import asyncio
 import datetime
 import logging
 import signal
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -265,14 +264,6 @@ def _flush_active_metrics(end_time: datetime.datetime) -> None:
     retry_failed_buckets()
 
 
-async def _capture_pending_danmaku() -> None:
-    try:
-        await asyncio.to_thread(danmaku_recovery.capture, tuple(runtime_state.DANMAKU_PENDING))
-    except (OSError, sqlite3.Error) as exc:
-        logger.error("[DanmakuRecovery] 退出暂存失败，剩余内存批次 rooms=%s error_type=%s",
-                     sorted(runtime_state.DANMAKU_PENDING), type(exc).__name__)
-
-
 async def pool_status_scheduler() -> None:
     while True:
         log_pool_status("periodic", level=logging.INFO)
@@ -299,7 +290,6 @@ async def main() -> None:
     attention_ready = asyncio.Event()
     runtime_state.STARTUP_ATTENTION_READY = attention_ready
     load_opening_payments()
-    danmaku_recovery.refresh_rooms()
     danmaku_metrics.start_tracking()
     init_room_info()
     init_session()
@@ -307,6 +297,7 @@ async def main() -> None:
     await asyncio.to_thread(event_ingestion.entry_monitor.reload)
     payments = payment_writer.PaymentWriter()
     await payments.start()
+    danmaku_recovery.refresh_rooms()
     payment_writer.writer = payments
     danmaku_recovery.start_collection()
     entry_worker = asyncio.create_task(event_ingestion.entry_monitor.worker(), name="entry-writer")
@@ -344,14 +335,7 @@ async def main() -> None:
         payment_writer.writer = None
         for room_id in tuple(runtime_state.WS_EVENT_BUFFERS):
             runtime_state.take_ws_buffer(room_id)
-        if unwritten_danmaku:
-            await danmaku_recovery.drain(5)
-            for room, pending in unwritten_danmaku.items():
-                if room not in runtime_state.DANMAKU_RECOVERY_ROOMS:
-                    await asyncio.to_thread(monitoring_jobs.persist_danmaku_batch, room, pending)
-                if not pending.is_empty():
-                    logger.error("[DanmakuRecovery] 停机时仍有未持久化批次 room_id=%s", room)
-        await _capture_pending_danmaku()
+        await asyncio.to_thread(danmaku_recovery.finish_pending, unwritten_danmaku)
         await event_ingestion.entry_monitor.flush()
         snapshot_tasks = [snapshot.task for snapshot in runtime_state.SESSION_END_SNAPSHOTS.values()
                           if snapshot.task is not None]
@@ -361,7 +345,6 @@ async def main() -> None:
         runtime_state.SESSION_END_SNAPSHOTS.clear()
         try:
             await asyncio.to_thread(_flush_active_metrics, _now())
-            await _capture_pending_danmaku()
             await danmaku_recovery.drain(5)
         finally:
             if runtime_state.aiohttp_session:

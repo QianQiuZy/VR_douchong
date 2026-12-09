@@ -29,8 +29,15 @@ DANMAKU_COLUMNS = {
     "normal_danmaku_count",
 }
 
+METRIC_FIELDS = ("sample_count", "payer_count", "gift", "guard", "super_chat", "blind_box_count", "blind_box_profit")
 
-def read_open_metrics(model, parent, session_id: int, pending_room: int | None = None):
+
+def has_bucket_metrics(model):
+    return or_(*(getattr(model, name) != 0 for name in METRIC_FIELDS))
+
+
+def read_open_metrics(model, parent, session_id: int, pending_room: int | None = None,
+                      *, restored_at: datetime.datetime | None = None):
     """Summarize all samples, then load just the last metric bucket in the same transaction."""
     # Open sessions stay in the hot tables across month boundaries. Older rows
     # only contain a rounded average and sample count.
@@ -50,12 +57,10 @@ def read_open_metrics(model, parent, session_id: int, pending_room: int | None =
                 DanmakuReplayCursor.stream == f"opening-payments:{pending_room}"
             ).scalar_subquery()
         # Danmaku-only placeholder rows may be newer than the last metric-bearing bucket.
-        latest = session.execute(
-            select(model, sample_sum, cursor).where(model.session_id == session_id, or_(
-                model.sample_count > 0, model.gift != 0, model.guard != 0, model.super_chat != 0,
-                model.blind_box_count != 0, model.blind_box_profit != 0, model.payer_count > 0,
-            )).order_by(model.bucket_index.desc()).limit(1)
-        ).first()
+        query = select(model, sample_sum, cursor).where(model.session_id == session_id, has_bucket_metrics(model))
+        if restored_at is not None:
+            query = query.where(model.start_time <= restored_at)
+        latest = session.execute(query.order_by(model.bucket_index.desc()).limit(1)).first()
     return latest, int(total or 0), int(samples or 0), int(maximum or 0), int(payers or 0)
 
 
@@ -80,7 +85,7 @@ def save_opening_payments(session_id, room_id, token, groups, session_size, buck
                 )
                 session.add(row)
             # A danmaku-only placeholder has the scheduled end even while the bucket is open.
-            has_metrics = row.sample_count or row.payer_count or row.gift or row.guard or row.super_chat or row.blind_box_count
+            has_metrics = any(getattr(row, name) for name in METRIC_FIELDS)
             row.end_time = max(row.end_time, group.last_event) if has_metrics else group.last_event
             row.payer_count = max(row.payer_count or 0, bucket_sizes.get(target.bucket_index, 0))
             for field, delta in group.amounts.items():

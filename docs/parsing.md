@@ -1,6 +1,6 @@
 # 当前解析说明
 
-核对日期：2026-10-21。本文描述当前检出代码的处理行为；[WebSocket 协议参考](./API.live_websocket.md) 包含更多平台事件和历史样本，不能据其 CMD 列表推断本项目已经入账。
+核对日期为 2026-12-09。下表列出采集器已接入的事件及其用途。其他平台事件和历史样本见 [WebSocket 协议参考](./API.live_websocket.md)。
 
 ## 处理链路
 
@@ -26,11 +26,14 @@
 | `SUPER_CHAT_MESSAGE` | JSON → SC 模型 | 金额、文本日志、日/月/场次/统计桶、付费指标 |
 | `SUPER_CHAT_MESSAGE_DELETE` | 可转为删除消息 | 未覆盖删除回调，当前不会删除已保存 SC |
 | `INTERACT_WORD` / `INTERACT_WORD_V2` | 老 JSON / base64 protobuf → 互动模型 | 仅 `msg_type=1` 的名单访客进房，排除房主本人 |
-| `POPULARITY_RED_POCKET_V2_NEW` | `data` → `PopularityRedPocketV2NewMessage` → `_on_red_pocket_v2_new` | 按 `rp_type` 识别红包，进程内暂存 10 分钟，仅追加到 `/gift/entry?cache=1` 的 `red_pocket`，不写 MySQL、不进入礼物/上舰金额统计 |
+| `POPULARITY_RED_POCKET_V2_NEW` | `data` → `PopularityRedPocketV2NewMessage` → `_on_red_pocket_v2_new` | 按 `rp_type` 识别红包，在访客实时接口展示 10 分钟。上舰红包另按房间和 `lot_id` 记录发包人，用于后续 Toast 归因 |
+| `POPULARITY_RED_POCKET_WINNER_LIST` / `POPULARITY_RED_POCKET_V2_WINNER_LIST` | `_on_red_pocket_winners` 读取批次、中奖 UID 和开奖时间 | 关联后续 35 分钟内的上舰 Toast，流水在收到 Toast 时入账 |
+| `ONLINE_RANK_COUNT` | `_on_online_rank_count` 读取 `online_count` 或 `count` | 与 HTTP 同接值校准，校准通过后可使用新鲜的 WS 采样 |
+| `ROOM_REAL_TIME_MESSAGE_UPDATE` | `_on_realtime_room_metrics` 读取 `fans_club` | 与 HTTP 粉丝团人数校准，校准通过后可使用新鲜的 WS 采样 |
 | `WARNING` | 直接消费顶层 `roomid`、`send_time` | 作废当前片段的有效时长，不主动下播 |
 | `CUT_OFF` | 顶层 `room_id`、`send_time` | 强制停止当前片段，进入 180 秒宽限流程 |
 | `ROOM_LOCK` | 顶层 `room_id`、`send_time`、`expire` | 同强制下播并记录锁定到期，阻止滞后状态恢复 |
-| `LIVE` / `PREPARING` | 没有业务回调 | 开下播由状态 API 轮询与生命周期模块确认 |
+| `LIVE` / `PREPARING` / `STOP_LIVE_ROOM_LIST` | `_on_live_signal` 接收开下播提示，停止列表须包含当前房间 | 调整状态查询优先级，开下播由 HTTP 轮询与生命周期模块确认 |
 | `ONLINE_RANK_V3`、PK、点赞等 | 部分为已知忽略，部分首次记录未知命令 | 当前没有对应业务入账或榜单 protobuf 模型 |
 
 内置库还注册开放平台 `LIVE_OPEN_PLATFORM_*` 回调，但本项目启动使用 Web 客户端，`MyHandler` 没有开放平台统计实现。不要把库具有的协议入口表述为本项目已启用功能。
@@ -107,7 +110,7 @@
 
 违规仅作废当前开播片段的有效时长，不撤回较早正常片段的贡献，也不删除金额或弹幕。强制下播按事件时间停止片段，锁定期间忽略滞后在播状态；解除后旧 `live_time` 不允许恢复有效计时。正好 180 秒仍可合并场次，超过 180 秒关闭原场次；重开会创建新的正常片段。
 
-`LIVE/PREPARING` 推送只用于与 HTTP 状态核对并调整查询优先级。启动、断线恢复、强制下播与宽限期到期沿用 `monitoring_jobs.py` 和 `room_lifecycle.py` 的定时流程。状态仍由统一状态机确认，保留 API 校正和独立到期调度。
+`LIVE`、`PREPARING` 和命中当前房间的 `STOP_LIVE_ROOM_LIST` 用于与 HTTP 状态核对并调整查询优先级。启动、断线恢复、强制下播与宽限期到期沿用 `monitoring_jobs.py` 和 `room_lifecycle.py` 的定时流程。
 
 ## 扩展解析时的核对顺序
 
