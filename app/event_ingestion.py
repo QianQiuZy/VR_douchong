@@ -30,7 +30,7 @@ from .metrics_runtime import (
 from .blivedm.models.web import PopularityRedPocketV2NewMessage
 from .data_types import money, valid_room_id
 from .models import LiveSession
-from .payment_attribution import Animation, attribution, upstream_id
+from .payment_attribution import attribution, upstream_id
 from .repositories.payments import Payment, persist_payment
 from .repositories.entries import save_entries
 from .runtime_state import SHANGHAI
@@ -220,8 +220,6 @@ class RedPocketMonitor:
 red_pocket_monitor = RedPocketMonitor()
 
 
-COMMON_NOTICE_GIFT_IDS = {"干杯之旅": 34527}
-
 COMMON_NOTICE_GIFT_COIN_MAP = {
     "干杯之旅": 10000,
     "启航之旅": 100000,
@@ -356,18 +354,6 @@ class MyHandler(blivedm.BaseHandler):
             if uids:
                 attribution.winners[client.room_id].append((now_local(), lot, uids))
 
-    def _on_common_animation(self, client, command) -> None:
-        data = command.get("data")
-        if not isinstance(data, dict):
-            return
-        order = upstream_id(data.get("order_id"))
-        uid = data.get("uid")
-        gift_id = data.get("gift_id")
-        if order and valid_room_id(uid) and type(gift_id) is int and gift_id > 0:
-            attribution.animations[client.room_id].append(
-                Animation(now_local(), order, uid, str(data.get("uname") or data.get("username") or ""), gift_id)
-            )
-
     def _on_online_rank_count(self, client, command) -> None:
         data = command.get("data", {})
         if isinstance(data, dict):
@@ -391,7 +377,6 @@ class MyHandler(blivedm.BaseHandler):
         **blivedm.BaseHandler._CMD_CALLBACK_DICT,
         "POPULARITY_RED_POCKET_WINNER_LIST": _on_red_pocket_winners,
         "POPULARITY_RED_POCKET_V2_WINNER_LIST": _on_red_pocket_winners,
-        "COMMON_ANIMATION": _on_common_animation,
         "ONLINE_RANK_COUNT": _on_online_rank_count,
         "ROOM_REAL_TIME_MESSAGE_UPDATE": _on_realtime_room_metrics,
         "LIVE": _on_live_signal,
@@ -460,12 +445,11 @@ class MyHandler(blivedm.BaseHandler):
 
     def _record_gift(
         self, client, gift_name, num, total_coin, uname="", uid=0, trigger_cookie_alert=False,
-        event_time=None, identities=(), *, blind_count=0, blind_profit=0, captured_owner=None,
+        event_time=None, identities=(), *, blind_count=0, blind_profit=0,
     ) -> None:
         event_time = event_time or now_local()
         self._record_payment(client, event_time, uid, "gift", total_coin, identities,
-                             blind_count=blind_count, blind_profit=blind_profit,
-                             captured_owner=captured_owner)
+                             blind_count=blind_count, blind_profit=blind_profit)
         log_message = f"[{client.room_id}] {uname} uid{uid} 赠送 {gift_name}×{num} ({total_coin / 1000:.2f})"
         logger.info(log_message)
         if trigger_cookie_alert and uid == 0:
@@ -547,10 +531,8 @@ class MyHandler(blivedm.BaseHandler):
             event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or now_local()
             gift_id = int(getattr(message, "gift_id", 0) or 0)
             item = int(getattr(message, "pack_occurrence", 0))
-            identities = tuple(
-                f"gift:{identity}:{gift_id}:{item}" for field in ("tid", "rnd")
-                if (identity := upstream_id(getattr(message, field, "")))
-            )
+            tid = upstream_id(getattr(message, "tid", ""))
+            identities = (f"gift:{tid}:{gift_id}:{item}",) if tid else ()
             count, profit = 0, 0
             if is_blind_box:
                 count = int(message.num or 0)
@@ -574,22 +556,9 @@ class MyHandler(blivedm.BaseHandler):
             if coin_value is None:
                 logger.info("[%s] COMMON_NOTICE_DANMAKU 未匹配礼物价格: %s", client.room_id, gift_name)
                 return
-            event_time = now_local()
             order_id = upstream_id(getattr(message, "order_id", ""))
-            gift_id = COMMON_NOTICE_GIFT_IDS.get(gift_name, 0)
-            owner = (runtime_state.WS_EVENT_BUFFERS.get(client.room_id), self._event_target(client.room_id, event_time))
-
-            def write():
-                order, uid = attribution.notice(client.room_id, event_time, order_id, sender, gift_id)
-                self._record_gift(client, gift_name, 1, coin_value, sender, uid,
-                                  event_time=event_time, identities=(f"notice:{order}",) if order else (),
-                                  captured_owner=owner)
-
-            if not order_id and not gift_id:
-                write()
-            else:
-                # Wait for both sides of the short join before deciding it is unique.
-                self._wait_for_attribution(write)
+            self._record_gift(client, gift_name, 1, coin_value, sender, 0, event_time=now_local(),
+                              identities=(f"notice:{order_id}",) if order_id else ())
         except Exception as exc:
             logger.exception("处理 COMMON_NOTICE_DANMAKU 礼物记录时出错: %s", type(exc).__name__, exc_info=False)
 

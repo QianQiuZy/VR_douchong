@@ -1932,6 +1932,56 @@ def test_duration_backfill_preview_archive_and_replay(services, monkeypatch):
                 conn.execute(text(f"DROP TABLE IF EXISTS `{name}`"))
 
 
+def test_paid_gifts_with_shared_rnd_keep_distinct_transactions(services, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from conftest import _ORIG_INSPECT
+
+    from app import event_ingestion, metrics_runtime
+    from app.blivedm.models.web import GiftMessage
+    from app.repositories import payments, session_15m, tables
+
+    _, engine, factory, _ = services
+    monkeypatch.setattr(tables, "engine", engine)
+    monkeypatch.setattr(tables, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(session_15m, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(metrics_runtime, "_buckets", {})
+    room, session = 3_020_000_011, 211
+    monkeypatch.setitem(runtime_state.CURRENT_SESSIONS, room, session)
+    when = event_ingestion.now_local().replace(microsecond=0)
+    midnight = when.replace(hour=0, minute=0, second=0)
+    month = month_str(when)
+    with factory.begin() as db:
+        db.add(RoomInfo(room_id=room, anchor_name="shared-rnd"))
+        db.add(LiveSession(id=session, room_id=room, start_time=midnight, month=month))
+    metrics_runtime.start_session(session, room, midnight)
+    handler = event_ingestion.MyHandler()
+    client = SimpleNamespace(room_id=room)
+    first = GiftMessage(
+        gift_id=5, gift_name="test", num=1, uname="viewer", uid=1, coin_type="gold",
+        total_price=1000, total_coin=1000, tid="txn-one", rnd="shared",
+        timestamp=int(when.replace(tzinfo=runtime_state.SHANGHAI).timestamp()),
+    )
+    second = replace(first, uid=2, tid="txn-two", total_price=2000, total_coin=2000)
+    packed = replace(first, pack_occurrence=1)
+    without_tid = replace(first, uid=3, tid="")
+    for message in (first, second, replace(first, rnd="different"), packed, packed, without_tid, without_tid):
+        handler._on_gift(client, message)
+
+    target = metrics_runtime.danmaku_bucket_target(session, when)
+    with factory() as db:
+        for row in (
+            db.get(RoomStatsMonthly, (room, month)),
+            db.get(RoomLiveStats, (room, when.date())),
+            db.get(LiveSession, session),
+            db.get(LiveSession15mStats, (session, target.bucket_index)),
+        ):
+            assert (row.gift, row.payer_count) == (Decimal("6.000"), 3)
+    assert whale_metrics.get_live_whale_metrics(room, month).total_revenue == 6000
+
+
 def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monkeypatch):
     from dataclasses import replace
     from sqlalchemy.exc import OperationalError

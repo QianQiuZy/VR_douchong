@@ -1,4 +1,5 @@
 import base64
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,6 +59,33 @@ def test_v2_normal_batch_does_not_trigger_blind_box_accounting(monkeypatch):
 
     # Then: the corrected total is recorded once without a false blind-box side effect.
     assert values == [(1000, 0, 0)]
+
+
+def test_v2_packet_occurrence_is_scoped_to_the_transaction_id():
+    gifts = [
+        GiftData(gift_id=1, gift_name="packed", num=1, tid=tid, rnd="txn")
+        for tid in ("", "txn", "txn")
+    ]
+    payload = {"pb": base64.b64encode(SendGiftV2(gift=gifts).dumps()).decode("ascii")}
+    messages = SendGiftV2Message.from_command(payload)
+    assert [(message.tid, message.pack_occurrence) for message in messages] == [
+        ("", 0), ("txn", 0), ("txn", 1),
+    ]
+
+
+def test_legacy_paid_gift_with_missing_wire_ids_reaches_payment_writer(monkeypatch):
+    payload = {
+        "giftName": "legacy", "num": 1, "uname": "fixture", "uid": 1,
+        "face": "", "guard_level": 0, "timestamp": 1, "giftId": 1,
+        "giftType": 0, "gift_info": {"img_basic": ""}, "action": "赠送",
+        "price": 700, "coin_type": "gold", "total_coin": 700,
+    }
+    paid = []
+    monkeypatch.setattr(event_ingestion, "persist_payment", paid.append)
+    event_ingestion.MyHandler().handle(
+        SimpleNamespace(room_id=1), {"cmd": "SEND_GIFT", "data": payload},
+    )
+    assert [(event.coins, event.uid, event.identities) for event in paid] == [(700, 1, ())]
 
 
 @pytest.mark.parametrize("blind", [None, {"gift_tip_price": 70}])

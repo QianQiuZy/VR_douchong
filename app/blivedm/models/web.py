@@ -403,7 +403,7 @@ class GiftMessage:
     price: int = 0
     """礼物单价瓜子数"""
     rnd: str = ''
-    """随机数，可能是去重用的。有时是时间戳+去重ID，有时是UUID"""
+    """上游随机字段，可能在多笔交易间复用"""
     coin_type: str = ''
     """瓜子类型，'silver'或'gold'，1000金瓜子 = 1元"""
     total_coin: int = 0
@@ -424,8 +424,9 @@ class GiftMessage:
     is_blind_box: Optional[bool] = None
     """明确的盲盒标记；None 兼容未经过协议解析的旧调用方"""
     blind_cost_coin: Optional[int] = None
-    pack_occurrence: int = 0
     """盲盒总成本（瓜子），独立于礼物流水；None 表示成本未知"""
+    pack_occurrence: int = 0
+    """同一交易和礼物 ID 在包内的序号"""
 
     @classmethod
     def from_command(cls, data: dict):
@@ -475,11 +476,11 @@ class GiftMessage:
             gift_img_basic=data['gift_info']['img_basic'],
             action=data['action'],
             price=data['price'],
-            rnd=data['rnd'],
+            rnd=data.get('rnd', ''),
             coin_type=data['coin_type'],
             total_coin=data['total_coin'],
             total_price=total_price,
-            tid=data['tid'],
+            tid=data.get('tid', ''),
             medal_level=medal_level,
             medal_name=medal_name,
             medal_room_id=medal_room_id,
@@ -584,7 +585,7 @@ class SendGiftV2Message:
                         'SEND_GIFT_V2 blind-box price missing; legacy cost fallback gift_id=%d',
                         gift.gift_id,
                     )
-            identity = (gift.tid or gift.rnd, gift.gift_id)
+            identity = (gift.tid, gift.gift_id)
             occurrence = occurrences.get(identity, 0)
             occurrences[identity] = occurrence + 1
             messages.append(

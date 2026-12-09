@@ -181,6 +181,24 @@ def test_entry_cache_missing_stale_corrupt_and_disabled_fail_closed(cache, monke
     assert client.get("/gift/entry?uid=7").status_code == 503
 
 
+@pytest.mark.parametrize(("mode", "query", "ident"), [("room", "room_id", 111111), ("uid", "uid", 7)])
+@pytest.mark.parametrize("missing", ["body", "digest"])
+def test_entry_shard_missing_body_or_digest_returns_503(cache, mode, query, ident, missing):
+    store, client = cache
+    publish(store, rows=[{"room_id": 111111, "uid": 7, "event_time": now_local()}])
+    path = f"/gift/entry?{query}={ident}"
+    assert client.get(path).json()["items"]
+
+    generation = store.client.get(store.key(f"month:{month_str()}"))
+    field = f"/gift/entry:{mode}:{ident}"
+    assert store.client.hdel(generation, field if missing == "body" else f"_hash:{field}") == 1
+    response = client.get(path)
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "1"
+    absent = client.get(f"/gift/entry?{query}={ident + 1}")
+    assert absent.status_code == 200 and absent.json()["items"] == []
+
+
 def test_entry_shares_existing_rate_limit_and_supports_identity_encoding(cache):
     store, client = cache
     publish(store)

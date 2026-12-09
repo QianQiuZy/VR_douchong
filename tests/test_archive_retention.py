@@ -187,6 +187,81 @@ def test_payment_writer_recovers_admitted_work_and_keeps_room_fifo(monkeypatch, 
     asyncio.run(exercise())
 
 
+def test_payment_shutdown_journals_work_waiting_for_space_even_when_database_is_down(monkeypatch, tmp_path):
+    import asyncio
+    import sqlite3
+    import threading
+
+    from app import payment_writer
+    from app.repositories.payments import Payment
+
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    room = 3_000_000_011
+    when = datetime.datetime.now()
+    events = [Payment.create(room, when, i, "gift", 1000, ()) for i in range(4)]
+    store = payment_writer._store
+    allow_store = threading.Event()
+    journal_attempted = threading.Event()
+
+    def blocked_store(entries):
+        if entries[0][1] != events[0] and not allow_store.is_set():
+            journal_attempted.set()
+            raise sqlite3.OperationalError("journal busy")
+        store(entries)
+
+    def unavailable(_event):
+        raise ConnectionError("database unavailable")
+
+    monkeypatch.setattr(payment_writer, "_store", blocked_store)
+    monkeypatch.setattr(payment_writer, "persist_payment", unavailable)
+
+    async def exercise():
+        worker = payment_writer.PaymentWriter(workers=1, capacity=1)
+        await worker.start()
+        await worker.submit(events[:1])
+        waiting = worker.submit_later(events[1:3])
+        await asyncio.sleep(0)
+        assert not waiting.done()
+
+        async def deferred():
+            await asyncio.sleep(0)
+            worker.submit_later(events[3:])
+
+        worker.track(deferred())
+        shutdown = asyncio.create_task(worker.close(timeout=0.01))
+        try:
+            assert await asyncio.to_thread(journal_attempted.wait, 2)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(shutdown), timeout=0.03)
+        finally:
+            allow_store.set()
+            await asyncio.wait_for(shutdown, timeout=3)
+        expected = [event.token for event in events]
+        assert [event.token for _, event in payment_writer._load()] == expected
+        replayed = []
+        monkeypatch.setattr(payment_writer, "persist_payment", lambda event: replayed.append(event.token))
+        restarted = payment_writer.PaymentWriter(workers=1, capacity=1)
+        await restarted.start()
+        await restarted.close()
+        assert replayed == expected
+        assert payment_writer._load() == []
+
+    asyncio.run(exercise())
+
+
+def test_payment_journal_drops_legacy_rnd_alias_for_gifts(monkeypatch, tmp_path):
+    from app import payment_writer
+    from app.repositories.payments import Payment
+
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    when = datetime.datetime.now()
+    gift = Payment.create(1, when, 2, "gift", 1000, ("gift:tid:4:0", "gift:rnd:4:0"))
+    guard = Payment.create(1, when, 2, "guard", 198000, ("guard:payflow", "guard:award:lot:2"))
+    payment_writer._store([("gift", gift), ("guard", guard)])
+    replayed = {ident: (event.token, tuple(event.identities)) for ident, event in payment_writer._load()}
+    assert replayed == {"gift": (gift.token, gift.identities[:1]), "guard": (guard.token, guard.identities)}
+
+
 @pytest.mark.parametrize(("stage", "error", "isolation_fails"), [
     ("persist", ValueError, False),
     ("delete", RuntimeError, False),

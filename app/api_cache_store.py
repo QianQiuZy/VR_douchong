@@ -102,11 +102,13 @@ else
     body = redis.call('HGET', generation, ARGV[1])
     if not body and ARGV[5] == 'entry' then
         if redis.call('HEXISTS', generation, '_entry-index') == 1 then
-            field = '_empty:' .. ARGV[4]
+            if redis.call('HEXISTS', generation, '_hash:' .. field) == 0 then
+                field = '_empty:' .. ARGV[4]
+            end
         else
             field = ARGV[4]
         end
-        body = redis.call('HGET', generation, field)
+        if field ~= ARGV[1] then body = redis.call('HGET', generation, field) end
     end
     if not body and ARGV[2] ~= '' and redis.call('HEXISTS', generation, '_room:' .. ARGV[2]) == 0 then
         body = redis.call('HGET', generation, '_empty:' .. ARGV[4])

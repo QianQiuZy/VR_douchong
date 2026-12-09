@@ -11,13 +11,74 @@
 
 回归覆盖抓包中的 12 个月提督套餐、半价阈值、盲盒成本、粉丝团真实零值、单房异常和开播补录边界。[当前解析](./parsing.md) · [运行约定](./runtime.md)
 
+### 交易去重、停机补写和访客分片
+
+- 普通礼物按可信 `tid`、礼物 ID 和包内子项序号去重。缺少 `tid` 时分别入账，由本地交易标识保证写入重试的幂等性。通知礼物统一记 `uid=0`，仅使用消息自带的可信订单号去重。红包舰长归因沿用当前逻辑。
+- 正常停机先等待已接收的付费与弹幕批次进入本地 SQLite。付费数据库排空超时后，待写流水保留在恢复日志中，重启后按原顺序续写。
+- 访客缓存分片缺少正文或校验值时返回 503。月份快照完整且对应房间或 UID 没有访客记录时返回空列表。历史归档数据按现有过期规则自然到期。
+
+### 存量库列类型迁移
+
+VR、PSP 和 VUP 分别在各自的 MySQL 库执行。维护窗口内暂停采集和归档写入，备份数据库，检查房间号无负值，再选中当前站点的库运行以下 SQL。它会为每张待迁移的主表和月归档表生成一条 `ALTER TABLE`，并保留列的空值约束、默认值和注释。MySQL 会话使用默认的字符串转义规则。
+
+先预览查询结果，再逐表执行输出的 DDL。执行后重跑查询，结果应为空。迁移后的房间号支持超过有符号 32 位的值，金额列保留三位小数。旧浮点列已经损失的精度需依靠原始交易记录核对。
+
+```sql
+SET SESSION group_concat_max_len = 16384;
+
+WITH candidates AS (
+    SELECT c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION, c.IS_NULLABLE,
+           c.COLUMN_DEFAULT, c.COLUMN_COMMENT,
+           CASE
+               WHEN c.COLUMN_NAME = 'room_id'
+                    AND (c.DATA_TYPE <> 'bigint' OR c.COLUMN_TYPE NOT LIKE '%unsigned')
+                   THEN 'BIGINT UNSIGNED'
+               WHEN NOT (c.DATA_TYPE = 'decimal'
+                         AND c.NUMERIC_PRECISION = 20 AND c.NUMERIC_SCALE = 3)
+                    AND (
+                        (c.COLUMN_NAME IN ('gift', 'guard', 'super_chat')
+                         AND (c.TABLE_NAME IN ('room_stats_monthly', 'room_live_stats',
+                                              'live_session', 'live_session_15m_stats')
+                              OR c.TABLE_NAME REGEXP
+                                 '^(room_live_stats|live_session|live_session_15m_stats)_[0-9]{6}$'))
+                        OR (c.COLUMN_NAME = 'price'
+                            AND c.TABLE_NAME REGEXP '^super_chat_log(_[0-9]{6})?$')
+                    )
+                   THEN 'DECIMAL(20,3)'
+           END AS target_type
+    FROM information_schema.COLUMNS AS c
+    JOIN information_schema.TABLES AS t
+      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+    WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
+      AND (c.TABLE_NAME IN ('room_info', 'attention', 'room_stats_monthly',
+                            'room_blind_box_monthly', 'room_live_stats', 'live_session',
+                            'live_session_15m_stats', 'super_chat_log', 'room_entry_log')
+           OR c.TABLE_NAME REGEXP
+              '^(attention|room_live_stats|live_session|live_session_15m_stats|super_chat_log|room_entry_log)_[0-9]{6}$')
+)
+SELECT CONCAT('ALTER TABLE ', CHAR(96), TABLE_NAME, CHAR(96), ' ',
+    GROUP_CONCAT(
+        CONCAT('MODIFY COLUMN ', CHAR(96), COLUMN_NAME, CHAR(96), ' ', target_type,
+               IF(IS_NULLABLE = 'YES', ' NULL', ' NOT NULL'),
+               CASE WHEN COLUMN_DEFAULT IS NOT NULL THEN CONCAT(' DEFAULT ', QUOTE(COLUMN_DEFAULT))
+                    WHEN IS_NULLABLE = 'YES' THEN ' DEFAULT NULL'
+                    ELSE '' END,
+               IF(COLUMN_COMMENT = '', '', CONCAT(' COMMENT ', QUOTE(COLUMN_COMMENT))))
+        ORDER BY ORDINAL_POSITION SEPARATOR ', '
+    ), ';') AS ddl
+FROM candidates
+WHERE target_type IS NOT NULL
+GROUP BY TABLE_NAME
+ORDER BY TABLE_NAME;
+```
+
 ## 已有问题与当前处理
 
 | 问题 | 当前处理与边界 | 相关实现 |
 | --- | --- | --- |
 | 重启时未开播房间抢先建立连接 | 状态轮询与连接并行，待连接房间中已确认在播的优先，首次连接保留 3 秒间隔 | `app/live_startup.py`、`app/live_client.py` |
 | 跨月未结束场次过早归档或结束后留在主表 | 按开始月份归档，结束缓冲后补扫；区间先于场次归档，排空结束快照并重试待写弹幕 | `app/bootstrap.py`、`app/archive_service.py` |
-| 旧数据库金额列精度与 ORM 不一致 | 启动只补缺失列，不修改旧列类型；需备份并在维护窗口手工迁移主表和归档表 | `app/models/aggregates.py`、[运行约定](./runtime.md) |
+| 旧数据库房间号宽度与金额精度不一致 | 启动只补缺失列。备份后在维护窗口手工迁移主表和归档表 | `app/models/aggregates.py`、[存量库列类型迁移](#存量库列类型迁移) |
 | `ROOM_LOCK` 未处理，状态 API 仍显示在播 | 当前处理强制下播、锁定到期及旧开播时间保护；仍保留 180 秒宽限期 | `app/room_lock_events.py`、`app/monitoring_jobs.py` |
 | 违规片段污染有效时长 | 实际直播时长保留违规片段。有效天按正常片段累计，缺少台账的历史数据需另行核对 | `app/repositories/session_duration.py` |
 | V2 礼物重复字段被当作单个礼物 | field 10 按列表解码、整包验证后逐条回调；普通多数量礼物按当前归一化规则入账 | `app/blivedm/models/web.py`、[当前解析](./parsing.md) |

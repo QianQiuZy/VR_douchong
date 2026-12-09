@@ -134,12 +134,8 @@ def schedule_capture(room_id: int) -> bool:
 
 async def stop_collection() -> None:
     global _async_capture
-    try:
-        await asyncio.wait_for(asyncio.gather(*_captures.values()), 6)
-    except TimeoutError:
-        logger.error("[DanmakuRecovery] 停机时 SQLite 暂存仍不可写")
-    finally:
-        _async_capture = False
+    _async_capture = False
+    await asyncio.gather(*_captures.values())
 
 
 def _deliver(db, stream, seq, room, token, data, deadline):

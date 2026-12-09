@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import sqlite3
 import threading
 import time
 
@@ -22,6 +23,41 @@ def test_failed_handoff_preserves_ram(tmp_path, monkeypatch):
         recovery.capture([7])
     assert runtime_state.DANMAKU_PENDING[7].monthly["202602"].total == 1
     assert not runtime_state.DANMAKU_RECOVERY_ROOMS
+
+
+def test_stop_collection_waits_for_a_captured_batch_to_be_journaled(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    pending_room(7)
+    original_store = recovery._store_batches
+    attempted = threading.Event()
+    writable = threading.Event()
+
+    def store(batches, merge_write):
+        if not writable.is_set():
+            attempted.set()
+            raise sqlite3.OperationalError("journal busy")
+        original_store(batches, merge_write)
+
+    monkeypatch.setattr(recovery, "_store_batches", store)
+
+    async def exercise():
+        recovery.start_collection()
+        assert recovery.schedule_capture(7)
+        assert not runtime_state.DANMAKU_PENDING
+        shutdown = asyncio.create_task(recovery.stop_collection())
+        try:
+            assert await asyncio.to_thread(attempted.wait, 2)
+            assert not shutdown.done()
+            assert not recovery.schedule_capture(8)
+        finally:
+            writable.set()
+            await asyncio.wait_for(shutdown, timeout=2)
+
+    asyncio.run(exercise())
+    runtime_state.DANMAKU_RECOVERY_ROOMS.clear()
+    recovery.refresh_rooms()
+    assert runtime_state.DANMAKU_RECOVERY_ROOMS == {7}
 
 
 def test_shutdown_deadline_keeps_work_for_next_process(tmp_path, monkeypatch):

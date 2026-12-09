@@ -225,19 +225,18 @@ def test_red_pocket_matches_room_and_lot_then_attributes_only_the_toast(monkeypa
     ]
 
 
-def test_notice_order_ids_override_names_and_ambiguous_names_remain_unattributed(monkeypatch):
+def test_notice_keeps_uid_zero_even_with_matching_animation(monkeypatch):
     paid = []
     monkeypatch.setattr(event_ingestion, "persist_payment", paid.append)
     handler = event_ingestion.MyHandler()
     client = SimpleNamespace(room_id=301)
-    for uid, order in ((7, "first"), (8, "second")):
-        handler.handle(client, {"cmd": "COMMON_ANIMATION", "data": {
-            "uid": uid, "uname": "same", "gift_id": 34527, "order_id": order,
-        }})
-    for order in ("second", ""):
+    handler.handle(client, {"cmd": "COMMON_ANIMATION", "data": {
+        "uid": 8, "uname": "viewer", "gift_id": 34527, "order_id": "notice-order",
+    }})
+    for order in ("notice-order", ""):
         handler.handle(client, {"cmd": "COMMON_NOTICE_DANMAKU", "data": {
-            "order_id": order, "content_segments": [{"text": "same"}, {"text": "干杯之旅"}],
+            "order_id": order, "content_segments": [{"text": "viewer"}, {"text": "干杯之旅"}],
         }})
     assert [(event.uid, event.identities, event.coins) for event in paid] == [
-        (8, ("notice:second",), 10000), (0, (), 10000),
+        (0, ("notice:notice-order",), 10000), (0, (), 10000),
     ]

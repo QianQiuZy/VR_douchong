@@ -31,6 +31,12 @@ def _encode(event):
 def _decode(body):
     values = json.loads(body)
     values["event_time"] = datetime.datetime.fromisoformat(values["event_time"])
+    identities = values["identities"]
+    if values["category"] == "gift" and len(identities) == 2 and all(
+        identity.startswith("gift:") for identity in identities
+    ):
+        # Older journals stored the transaction ID first and the reusable rnd second.
+        values["identities"] = identities[:1]
     if target := values["target"]:
         for name in ("start_time", "end_time"):
             target[name] = datetime.datetime.fromisoformat(target[name])
@@ -91,6 +97,7 @@ class PaymentWriter:
         self.workers = []
         self.submissions = set()
         self.pending = Counter()
+        self._closing = False
 
     async def _io(self, executor, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(executor, partial(fn, *args))
@@ -106,13 +113,19 @@ class PaymentWriter:
         await asyncio.shield(self.submit_later(events))
 
     async def _submit(self, events):
-        for group in batched(events, min(32, self._capacity)):
-            index = group[0].room_id % len(self.queues)
-            async with self.admission[index]:
+        if not events:
+            return
+        room = events[0].room_id
+        index = room % len(self.queues)
+        async with self.admission[index]:
+            for group in batched(events, min(32, self._capacity)):
                 entries = []
+                reserved = 0
                 try:
                     for event in group:
-                        await self.slots[index].acquire()
+                        if not self._closing:
+                            await self.slots[index].acquire()
+                            reserved += 1
                         self.pending[event.room_id] += 1
                         entries.append((uuid4().hex, event))
                     delay = 0.1
@@ -122,14 +135,14 @@ class PaymentWriter:
                             break
                         except (OSError, sqlite3.Error) as exc:
                             logger.warning("[Payment] 暂存待重试 room_id=%s error_type=%s",
-                                           group[0].room_id, type(exc).__name__)
+                                           room, type(exc).__name__)
                             await asyncio.sleep(delay)
                             delay = min(5, delay * 2)
-                    for ident, event in entries:
-                        self.queues[index].put_nowait((ident, event, True))
+                    for position, (ident, event) in enumerate(entries):
+                        self.queues[index].put_nowait((ident, event, position < reserved))
                 except BaseException:
-                    for _, event in entries:
-                        self._finished(index, event.room_id, True)
+                    for position, (_, event) in enumerate(entries):
+                        self._finished(index, event.room_id, position < reserved)
                     raise
 
     def submit_later(self, events):
@@ -186,10 +199,15 @@ class PaymentWriter:
                 self._finished(index, event.room_id, release)
 
     async def close(self, timeout=10):
+        self._closing = True
+        # A stalled database can fill a shard. Wake the one submitter holding its
+        # admission lock so all accepted work can reach SQLite in submission order.
+        for slots in self.slots:
+            slots.release()
         try:
+            while self.submissions:
+                await asyncio.gather(*self.submissions, return_exceptions=True)
             async with asyncio.timeout(timeout):
-                while self.submissions:
-                    await asyncio.gather(*self.submissions, return_exceptions=True)
                 await asyncio.gather(*(queue.join() for queue in self.queues))
         except TimeoutError:
             logger.warning("[Payment] 停机排空超时，已暂存的交易下次启动继续处理")
