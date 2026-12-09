@@ -595,7 +595,7 @@ class MyHandler(blivedm.BaseHandler):
             room_id = client.room_id
             if room_id is None:
                 return
-            value = money(message.price)
+            value = money("super_chat", message.price)
             event_time = _timestamp_to_datetime(getattr(message, "start_time", None))
             if event_time is None:
                 event_time = _timestamp_to_datetime(getattr(message, "timestamp", None))

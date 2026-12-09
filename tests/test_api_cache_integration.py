@@ -1977,7 +1977,7 @@ def test_paid_gifts_with_shared_rnd_keep_distinct_transactions(services, monkeyp
             db.get(LiveSession, session),
             db.get(LiveSession15mStats, (session, target.bucket_index)),
         ):
-            assert (row.gift, row.payer_count) == (Decimal("6.000"), 3)
+            assert (row.gift, row.payer_count) == (Decimal("6.0"), 3)
     assert whale_metrics.get_live_whale_metrics(room, month).total_revenue == 6000
 
 
@@ -2017,7 +2017,7 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     amount = 100000000000000
     first = payments.Payment.create(room, when, 1, "gift", amount, ("gift:abc:5:0",), target=target)
     payments.persist_payment(first)
-    second = payments.Payment.create(room, when, 2, "gift", 1, ("gift:def:9:0", "gift:alias:9:0"),
+    second = payments.Payment.create(room, when, 2, "gift", 100, ("gift:def:9:0", "gift:alias:9:0"),
                                      target=target, blind_count=1, blind_profit=-10)
     original_attach = payments._attach
 
@@ -2054,7 +2054,7 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     assert payments.persist_payment(second)
     assert not payments.persist_payment(replace(second, token=uuid.uuid4().hex, identities=("gift:alias:9:0",)))
     for i in range(10):
-        payments.persist_payment(payments.Payment.create(room, when, 2, "gift", 1, (f"gift:small:{i}",), target=target))
+        payments.persist_payment(payments.Payment.create(room, when, 2, "gift", 100, (f"gift:small:{i}",), target=target))
 
     sc = payments.Payment.create(room, when, 2, "super_chat", 2000, ("sc:777",), target=target,
                                  steel=True, sc_log=("viewer", "synthetic"))
@@ -2064,7 +2064,7 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
     payments.persist_payment(replace(sc, token=uuid.uuid4().hex, room_id=other, target=None))
     metrics_runtime.checkpoint_session(41, start + datetime.timedelta(minutes=17))
 
-    expected = Decimal("100000000000.011")
+    expected = Decimal("100000000001.1")
     with factory() as db:
         assert db.get(RoomStatsMonthly, (room, month_str(when))).gift == expected
         assert db.get(RoomLiveStats, (room, when.date())).gift == expected
@@ -2078,7 +2078,7 @@ def test_paid_events_commit_once_across_late_buckets_and_lost_ack(services, monk
         assert db.get(RoomLiveStats, (other, when.date())).steel_coin_count == 1
         assert db.query(SuperChatLog).filter_by(room_id=room).count() == 2
     metrics = whale_metrics.get_live_whale_metrics(room, month_str(when))
-    assert metrics.total_revenue == amount + 11 + 4000
+    assert metrics.total_revenue == amount + 1100 + 4000
     assert redis_metrics._client.smembers("vr:payer:bucket:41:0") == {"1", "2"}
     cache = ApiCache(store)
     cache.refresh_hot(discover=True)
@@ -2111,7 +2111,7 @@ def test_restart_after_payment_on_danmaku_placeholder(services, monkeypatch, leg
         assert payments.persist_payment(event)
     with factory.begin() as db:
         row = db.get(LiveSession15mStats, (sid, 0))
-        assert (row.end_time, row.gift, row.danmaku_count) == (paid_at, Decimal("10.000"), 1)
+        assert (row.end_time, row.gift, row.danmaku_count) == (paid_at, Decimal("10.0"), 1)
         if legacy_end:
             row.end_time = target.end_time
             # A prior collector could already have written an inverted row in the future bucket.
@@ -2127,7 +2127,7 @@ def test_restart_after_payment_on_danmaku_placeholder(services, monkeypatch, leg
     metrics.checkpoint_session(sid, sampled_at)
     with factory() as db:
         row = db.get(LiveSession15mStats, (sid, 0))
-        assert (row.start_time, row.end_time, row.sample_count, row.gift) == (start, sampled_at, 1, Decimal("10.000"))
+        assert (row.start_time, row.end_time, row.sample_count, row.gift) == (start, sampled_at, 1, Decimal("10.0"))
         assert db.query(LiveSession15mStats).filter_by(session_id=sid).count() == (2 if legacy_end else 1)
 
 
@@ -2169,7 +2169,7 @@ def test_shutdown_preserves_four_rooms_under_a_real_journal_write_lock(services,
             assert payment_writer._load() == []
     asyncio.run(exercise())
     with factory() as db:
-        assert [db.get(RoomStatsMonthly, (r, month_str(start))).gift for r in rooms] == [Decimal("1.000")] * 4
+        assert [db.get(RoomStatsMonthly, (r, month_str(start))).gift for r in rooms] == [Decimal("1.0")] * 4
 
 
 @pytest.mark.parametrize("scenario", ["direct", "older_journal", "lost_sql_ack", "slow_sql", "both_journals_locked"])
@@ -2307,7 +2307,7 @@ def test_real_guard_award_projects_both_shares_once_after_redis_ack_loss(service
             with pytest.raises(redis.ConnectionError):
                 payments.persist_payment(pay)
         with factory() as db:
-            assert db.get(RoomStatsMonthly, (room, month)).guard == Decimal("198.000")
+            assert db.get(RoomStatsMonthly, (room, month)).guard == Decimal("198")
         assert payments.persist_payment(pay)
         assert payments.persist_payment(replace(pay, target=target))
         assert payments.persist_payment(replace(pay, target=target))
@@ -2315,7 +2315,7 @@ def test_real_guard_award_projects_both_shares_once_after_redis_ack_loss(service
         with factory() as db:
             for row in (db.get(RoomStatsMonthly, (room, month)), db.get(RoomLiveStats, (room, at.date())),
                         db.get(LiveSession, sid), db.get(LiveSession15mStats, (sid, 0))):
-                assert (row.guard, row.payer_count) == (Decimal("198.000"), 2)
+                assert (row.guard, row.payer_count) == (Decimal("198"), 2)
         assert whale_client.hgetall(whale_keys[1]) == {b"7": b"1900", b"8": b"196100"}
         assert whale_metrics.get_live_whale_metrics(room, month).total_revenue == 198_000
         assert redis_metrics._client.smembers(f"vr:payer:bucket:{sid}:0") == {"7", "8"}
@@ -2357,7 +2357,7 @@ def test_real_permanent_sql_failure_is_quarantined_without_writing_redis(service
         asyncio.run(exercise())
         with factory() as db:
             monthly = db.get(RoomStatsMonthly, (room, month))
-            assert (monthly.gift, monthly.super_chat, monthly.payer_count) == (Decimal("1.000"), 0, 1)
+            assert (monthly.gift, monthly.super_chat, monthly.payer_count) == (Decimal("1.0"), 0, 1)
             assert not db.query(SuperChatLog).filter_by(room_id=room).count()
         assert whale_client.hgetall(whale_keys[1]) == {b"81": b"1000"}
         assert redis_metrics._client.smembers(f"vr:payer:month:{month}:{room}") == {"81"}
@@ -2395,7 +2395,7 @@ def test_real_payment_takes_session_lock_before_the_day_row(services, monkeypatc
             assert future.result(timeout=5)
         with factory() as db:
             assert db.get(RoomLiveStats, (111111, start.date())).duration == 3605
-            assert db.get(LiveSession, 1).gift == Decimal("13.500")
+            assert db.get(LiveSession, 1).gift == Decimal("13.5")
     finally:
         sql_event.remove(engine, "before_cursor_execute", observe)
 
@@ -2446,7 +2446,7 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
         db.add(LiveSession(id=sid, room_id=room, start_time=first, month="200601",
                            end_time=target.end_time + datetime.timedelta(minutes=3)))
     try:
-        payments.persist_payment(payments.Payment.create(room, after, 1, "gift", 15, ("xm:initial",), target=target))
+        payments.persist_payment(payments.Payment.create(room, after, 1, "gift", 1500, ("xm:initial",), target=target))
         assert archive_service.archive_live_session("200601", session_ids=(sid,)) == 1
         daily = f"vr:payer:day:{after:%Y%m%d}:{room}"
         month_key = f"vr:payer:month:{after:%Y%m}:{room}"
@@ -2475,7 +2475,7 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
         metric_archive_retention.refresh_retention()
         assert redis_metrics._client.expiretime(daily) == before
 
-        late = payments.Payment.create(room, after, 2, "gift", 1, ("xm:late",), target=target)
+        late = payments.Payment.create(room, after, 2, "gift", 100, ("xm:late",), target=target)
         payments.persist_payment(late)
         payments.persist_payment(late)
         assert redis_metrics._client.ttl(bucket_key) == -1
@@ -2483,11 +2483,11 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
         assert redis_metrics._client.scard(bucket_key) == 2
         with engine.connect() as connection:
             for table in archive_tables:
-                assert connection.scalar(text(f"SELECT gift FROM `{table}` WHERE room_id=:room"), {"room": room}) == Decimal("0.016")
+                assert connection.scalar(text(f"SELECT gift FROM `{table}` WHERE room_id=:room"), {"room": room}) == Decimal("1.6")
         new_target = DanmakuBucketTarget(
             sid, room, "200601", 1, target.end_time, target.end_time + datetime.timedelta(minutes=15),
         )
-        new_payment = payments.Payment.create(room, new_target.start_time, 2, "gift", 2,
+        new_payment = payments.Payment.create(room, new_target.start_time, 2, "gift", 200,
                                               ("xm:late-new-bucket",), target=new_target)
         payments.persist_payment(new_payment)
         new_bucket_key = f"vr:payer:bucket:{sid}:1"
@@ -2497,7 +2497,7 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
             assert db.execute(text(
                 "SELECT gift, payer_count FROM live_session_15m_stats_200601 "
                 "WHERE session_id=:sid AND bucket_index=1"
-            ), {"sid": sid}).one() == (Decimal("0.002"), 1)
+            ), {"sid": sid}).one() == (Decimal("0.2"), 1)
         assert redis_metrics._client.ttl(new_bucket_key) == -1
         metric_archive_retention.refresh_retention()
         assert ARCHIVED_DETAIL_SECONDS - 60 < redis_metrics._client.ttl(new_bucket_key) <= ARCHIVED_DETAIL_SECONDS

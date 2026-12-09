@@ -248,7 +248,7 @@ def persist_payment(event: Payment) -> bool:
     if event.target is not None and not is_current_month(event.target.month):
         if sc_log_table_exists(live_session_table_name(event.target.month)):
             ensure_live_session_15m_stats_archive_table(event.target.month)
-    value = Decimal(event.coins).scaleb(-3)
+    value = money(event.category, Decimal(event.coins).scaleb(-3))
     amounts = {event.category: value}
     if event.blind_count:
         amounts.update(blind_box_count=event.blind_count, blind_box_profit=event.blind_profit)
@@ -278,7 +278,7 @@ def persist_payment(event: Payment) -> bool:
                 db.execute(text(
                     f"INSERT INTO `{sc_table}` (room_id, uid, uname, price, message, send_time) "
                     "VALUES (:room, :uid, :name, :price, :message, :at)"
-                ), {"room": event.room_id, "uid": event.uid, "price": money(value), "at": event.event_time,
+                ), {"room": event.room_id, "uid": event.uid, "price": value, "at": event.event_time,
                     "name": event.sc_log[0], "message": event.sc_log[1]})
         needs_metrics = receipt.metrics_pending or (event.target is not None and receipt.attachment_metrics_pending)
     if needs_metrics:

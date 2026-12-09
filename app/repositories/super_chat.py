@@ -53,7 +53,7 @@ def log_super_chat(
                 room_id=room_id,
                 uname=uname or "",
                 uid=int(uid or 0),
-                price=money(price or 0),
+                price=money("super_chat", price or 0),
                 message=content or "",
                 send_time=final_time,
             ))
@@ -70,7 +70,7 @@ def log_super_chat(
                     "uname": uname or "",
                     "uid": int(uid or 0),
                     "send_time": final_time,
-                    "price": money(price or 0),
+                    "price": money("super_chat", price or 0),
                     "message": content or "",
                 },
             )

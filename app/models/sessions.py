@@ -3,7 +3,7 @@ import datetime
 from sqlalchemy import BigInteger, Column, DateTime, Index, Integer, Numeric, String, Text
 
 from .. import DanmakuBucketTarget, DanmakuCounts
-from ..data_types import MONEY, ROOM_ID
+from ..data_types import GIFT_AMOUNT, ROOM_ID, WHOLE_YUAN
 from ..database import Base
 from ..repositories.live_session_snapshots import (
     add_danmaku_by_id,
@@ -38,9 +38,9 @@ class LiveSession(Base):
     start_time = Column(DateTime, nullable=False)
     end_time = Column(DateTime, nullable=True)
     title = Column(String(255), default="", nullable=False)
-    gift = Column(MONEY, default=0, nullable=False)
-    guard = Column(MONEY, default=0, nullable=False)
-    super_chat = Column(MONEY, default=0, nullable=False)
+    gift = Column(GIFT_AMOUNT, default=0, nullable=False)
+    guard = Column(WHOLE_YUAN, default=0, nullable=False)
+    super_chat = Column(WHOLE_YUAN, default=0, nullable=False)
     month = Column(String(6), nullable=False, index=True)
     blind_box_count = Column(Integer, default=0, nullable=False)
     blind_box_profit = Column(Integer, default=0, nullable=False)
@@ -173,7 +173,7 @@ class SuperChatLog(Base):
     uname = Column(String(100), nullable=False)
     uid = Column(BigInteger, nullable=False)
     send_time = Column(DateTime, nullable=False, index=True)
-    price = Column(MONEY, nullable=False)
+    price = Column(WHOLE_YUAN, nullable=False)
     message = Column(String(500), nullable=False)
     __table_args__ = (
         Index("idx_scl_room_time", "room_id", "send_time"),
@@ -198,9 +198,9 @@ class LiveSession15mStats(Base):
     month = Column(String(6), nullable=False, index=True)
     start_time = Column(DateTime, nullable=False)
     end_time = Column(DateTime, nullable=False)
-    gift = Column(MONEY, default=0, nullable=False)
-    guard = Column(MONEY, default=0, nullable=False)
-    super_chat = Column(MONEY, default=0, nullable=False)
+    gift = Column(GIFT_AMOUNT, default=0, nullable=False)
+    guard = Column(WHOLE_YUAN, default=0, nullable=False)
+    super_chat = Column(WHOLE_YUAN, default=0, nullable=False)
     blind_box_count = Column(Integer, default=0, nullable=False)
     blind_box_profit = Column(Integer, default=0, nullable=False)
     danmaku_count = Column(Integer, default=0, nullable=False)

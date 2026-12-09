@@ -90,7 +90,7 @@ def save_opening_payments(session_id, room_id, token, groups, session_size, buck
             row.payer_count = max(row.payer_count or 0, bucket_sizes.get(target.bucket_index, 0))
             for field, delta in group.amounts.items():
                 if field in ("gift", "guard", "super_chat"):
-                    delta = money(delta)
+                    delta = money(field, delta)
                 setattr(row, field, (getattr(row, field) or 0) + delta)
                 setattr(parent, field, getattr(parent, field) + delta)
 
@@ -121,7 +121,9 @@ def upsert_stats(
     preserve_payments: bool = False,
 ) -> bool:
     """Replace one completed bucket idempotently."""
-    gift, guard, super_chat = map(money, (gift, guard, super_chat))
+    gift = money("gift", gift)
+    guard = money("guard", guard)
+    super_chat = money("super_chat", super_chat)
     session = Session()
     try:
         values = {

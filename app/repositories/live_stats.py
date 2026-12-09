@@ -159,7 +159,9 @@ def add_daily_metrics(
     steel_coin_delta: int = 0,
 ) -> None:
     """Immediately upsert room-day money and absolute/delta counters."""
-    gift, guard, super_chat = map(money, (gift, guard, super_chat))
+    gift = money("gift", gift)
+    guard = money("guard", guard)
+    super_chat = money("super_chat", super_chat)
     month_code = month_str(datetime.datetime.combine(date_value, datetime.time.min))
     session = Session()
     try:

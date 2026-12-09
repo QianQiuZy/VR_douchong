@@ -158,7 +158,9 @@ def add_values_by_id(
         if not row:
             return
         add_payment_values(session, model, row.id, {
-            "gift": money(gift), "guard": money(guard), "super_chat": money(super_chat),
+            "gift": money("gift", gift),
+            "guard": money("guard", guard),
+            "super_chat": money("super_chat", super_chat),
             "blind_box_count": int(blind_box_count), "blind_box_profit": int(blind_box_profit),
         })
         changed_month = getattr(row, "month", None)
@@ -191,7 +193,9 @@ def add_values_by_room_open(
         if not row:
             return
         add_payment_values(session, model, row.id, {
-            "gift": money(gift), "guard": money(guard), "super_chat": money(super_chat),
+            "gift": money("gift", gift),
+            "guard": money("guard", guard),
+            "super_chat": money("super_chat", super_chat),
             "blind_box_count": int(blind_box_count), "blind_box_profit": int(blind_box_profit),
         })
         changed_month = getattr(row, "month", None)

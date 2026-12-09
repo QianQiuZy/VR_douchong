@@ -124,6 +124,8 @@ def _write_opening_payments(room_id: int) -> None:
                 if bucket.included_payment_token == batch.token:
                     continue  # A restored SQL snapshot already includes this unacknowledged batch.
                 for field, delta in group.amounts.items():
+                    if field in ("gift", "guard", "super_chat"):
+                        delta = money(field, delta)
                     setattr(bucket, field, getattr(bucket, field) + delta)
                 bucket.payer_count = max(bucket.payer_count, sizes.get(target.bucket_index, 0))
         queue.popleft()
@@ -296,9 +298,9 @@ def record_payment(
         if bucket is None:
             return
         bucket = _advance(bucket, event_time)
-        bucket.gift += money(gift)
-        bucket.guard += money(guard)
-        bucket.super_chat += money(super_chat)
+        bucket.gift += money("gift", gift)
+        bucket.guard += money("guard", guard)
+        bucket.super_chat += money("super_chat", super_chat)
         bucket.payment_dirty = True
         bucket.blind_box_count += int(blind_box_count)
         bucket.blind_box_profit += int(blind_box_profit)

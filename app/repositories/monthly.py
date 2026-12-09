@@ -16,7 +16,9 @@ logger = logging.getLogger(__name__)
 
 
 def add_room_stats_amounts(model, room_id: int, month: str, gift: float = 0.0, guard: float = 0.0, super_chat: float = 0.0) -> None:
-    gift, guard, super_chat = map(money, (gift, guard, super_chat))
+    gift = money("gift", gift)
+    guard = money("guard", guard)
+    super_chat = money("super_chat", super_chat)
     if not gift and not guard and not super_chat:
         return
     for attempt in range(1, 7):

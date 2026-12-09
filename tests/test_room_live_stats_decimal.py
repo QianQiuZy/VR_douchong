@@ -6,7 +6,8 @@ from sqlalchemy.dialects.mysql import DECIMAL, FLOAT
 from sqlalchemy.exc import SQLAlchemyError
 
 from app import database
-from app.models import RoomLiveStats
+from app.data_types import money
+from app.models import LiveSession, LiveSession15mStats, RoomLiveStats, RoomStatsMonthly
 
 
 class NoRows:
@@ -14,17 +15,24 @@ class NoRows:
         return None
 
 
-def test_room_live_stats_model_uses_exact_money_types():
-    # Given a fresh database created from ORM metadata
-    columns = RoomLiveStats.__table__.columns
+@pytest.mark.parametrize("model", [RoomLiveStats, RoomStatsMonthly, LiveSession, LiveSession15mStats])
+def test_statistics_models_use_exact_money_types(model):
+    columns = model.__table__.columns
 
-    # When inspecting its three money columns
-    # Then their precision and scale match the production schema
     assert [(columns[name].type.precision, columns[name].type.scale) for name in (
         "gift", "guard", "super_chat"
-    )] == [(20, 3)] * 3
+    )] == [(20, 1), (20, 0), (20, 0)]
     assert all(isinstance(columns[name].type, Numeric) and not isinstance(columns[name].type, FLOAT)
                for name in ("gift", "guard", "super_chat"))
+
+
+@pytest.mark.parametrize(("field", "input_yuan", "stored_yuan"), [
+    ("gift", "12.25", "12.3"),
+    ("guard", "197.999999", "198"),
+    ("super_chat", "30.000001", "30"),
+])
+def test_payment_amount_rounds_to_mysql_scale(field, input_yuan, stored_yuan):
+    assert str(money(field, input_yuan)) == stored_yuan
 
 
 @pytest.mark.parametrize("already_decimal", [False, True])

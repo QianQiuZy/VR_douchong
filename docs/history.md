@@ -21,7 +21,7 @@
 
 VR、PSP 和 VUP 分别在各自的 MySQL 库执行。维护窗口内暂停采集和归档写入，备份数据库，检查房间号无负值，再选中当前站点的库运行以下 SQL。它会为每张待迁移的主表和月归档表生成一条 `ALTER TABLE`，并保留列的空值约束、默认值和注释。MySQL 会话使用默认的字符串转义规则。
 
-先预览查询结果，再逐表执行输出的 DDL。执行后重跑查询，结果应为空。迁移后的房间号支持超过有符号 32 位的值，金额列保留三位小数。旧浮点列已经损失的精度需依靠原始交易记录核对。
+先预览查询结果，再逐表执行输出的 DDL。执行后重跑查询，结果应为空。迁移后的房间号支持超过有符号 32 位的值，礼物金额使用 `DECIMAL(20,1)`，上舰、SC 金额和 SC 明细单价使用 `DECIMAL(20,0)`。1.1.4 日表及其月归档中已符合目标精度的金额列会被跳过。超出目标小数位的历史金额在转换时会舍入。旧浮点列已经损失的精度需依靠原始交易记录核对。
 
 ```sql
 SET SESSION group_concat_max_len = 16384;
@@ -34,7 +34,7 @@ WITH candidates AS (
                     AND (c.DATA_TYPE <> 'bigint' OR c.COLUMN_TYPE NOT LIKE '%unsigned')
                    THEN 'BIGINT UNSIGNED'
                WHEN NOT (c.DATA_TYPE = 'decimal'
-                         AND c.NUMERIC_PRECISION = 20 AND c.NUMERIC_SCALE = 3)
+                         AND c.NUMERIC_PRECISION = 20 AND c.NUMERIC_SCALE = IF(c.COLUMN_NAME = 'gift', 1, 0))
                     AND (
                         (c.COLUMN_NAME IN ('gift', 'guard', 'super_chat')
                          AND (c.TABLE_NAME IN ('room_stats_monthly', 'room_live_stats',
@@ -44,7 +44,7 @@ WITH candidates AS (
                         OR (c.COLUMN_NAME = 'price'
                             AND c.TABLE_NAME REGEXP '^super_chat_log(_[0-9]{6})?$')
                     )
-                   THEN 'DECIMAL(20,3)'
+                   THEN IF(c.COLUMN_NAME = 'gift', 'DECIMAL(20,1)', 'DECIMAL(20,0)')
            END AS target_type
     FROM information_schema.COLUMNS AS c
     JOIN information_schema.TABLES AS t

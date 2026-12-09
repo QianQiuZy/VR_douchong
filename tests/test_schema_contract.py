@@ -63,6 +63,8 @@ class TestSchemaTablesAndColumns:
                     "live_session",
                     "live_session_15m_stats",
                     "live_session_15m_stats_202501",
+                    "room_live_stats",
+                    "room_live_stats_202501",
                     "room_stats_monthly",
                 ]
 
@@ -88,6 +90,13 @@ class TestSchemaTablesAndColumns:
         monkeypatch.setattr(database, "engine", _Engine())
 
         database.ensure_runtime_schema()
+
+        for table in (
+            "room_live_stats", "room_live_stats_202501",
+            "live_session_15m_stats", "live_session_15m_stats_202501",
+        ):
+            for field, scale in (("gift", 1), ("guard", 0), ("super_chat", 0)):
+                assert f"ALTER TABLE `{table}` ADD COLUMN `{field}` DECIMAL(20,{scale}) NOT NULL DEFAULT 0" in statements
 
         hot_changes = [sql for sql in statements if "`live_session_15m_stats`" in sql]
         archive_changes = [sql for sql in statements if "`live_session_15m_stats_202501`" in sql]
@@ -293,7 +302,7 @@ class TestSchemaTablesAndColumns:
         }
         assert columns["duration"]["type"] == Integer.__name__
         assert columns["duration"]["default"] == 0
-        for metric, scale in (("gift", 3), ("guard", 3), ("super_chat", 3)):
+        for metric, scale in (("gift", 1), ("guard", 0), ("super_chat", 0)):
             assert columns[metric]["type"] == Numeric.__name__
             assert (table.c[metric].type.precision, table.c[metric].type.scale) == (20, scale)
             assert columns[metric]["default"] == 0
@@ -465,6 +474,7 @@ class TestSchemaTablesAndColumns:
         assert columns["message"]["type"] == String.__name__
         assert columns["message"]["length"] == 500
         assert columns["price"]["type"] == Numeric.__name__
+        assert (table.c.price.type.precision, table.c.price.type.scale) == (20, 0)
         index_specs = {(idx.name, tuple(c.name for c in idx.columns)) for idx in table.indexes}
         assert index_specs == {
             ("idx_scl_room_time", ("room_id", "send_time")),

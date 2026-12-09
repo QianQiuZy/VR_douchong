@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from .. import DanmakuCounts
 from ..danmaku_metrics import initial_monthly_count
-from ..data_types import MONEY, ROOM_ID
+from ..data_types import GIFT_AMOUNT, ROOM_ID, WHOLE_YUAN
 from ..database import Base
 from ..repositories.live_stats import (
     add_daily_metrics,
@@ -39,9 +39,9 @@ class RoomStatsMonthly(Base):
     __tablename__ = "room_stats_monthly"
     room_id = Column(ROOM_ID, nullable=False)
     month = Column(String(6), nullable=False)
-    gift = Column(MONEY, default=0, nullable=False)
-    guard = Column(MONEY, default=0, nullable=False)
-    super_chat = Column(MONEY, default=0, nullable=False)
+    gift = Column(GIFT_AMOUNT, default=0, nullable=False)
+    guard = Column(WHOLE_YUAN, default=0, nullable=False)
+    super_chat = Column(WHOLE_YUAN, default=0, nullable=False)
     payer_count = Column(Integer, default=0, nullable=False)
     danmaku_count = Column(Integer, default=0, nullable=True)
     emoticon_danmaku_count = Column(Integer, nullable=True)
@@ -117,9 +117,9 @@ class RoomLiveStats(Base):
     date = Column(Date, nullable=False)
     duration = Column(Integer, default=0, nullable=False)
     invalid_live_seconds = Column(Integer, default=0, server_default="0", nullable=False)
-    gift = Column(MONEY, default=0, nullable=False)
-    guard = Column(MONEY, default=0, nullable=False)
-    super_chat = Column(MONEY, default=0, nullable=False)
+    gift = Column(GIFT_AMOUNT, default=0, nullable=False)
+    guard = Column(WHOLE_YUAN, default=0, nullable=False)
+    super_chat = Column(WHOLE_YUAN, default=0, nullable=False)
     payer_count = Column(Integer, default=0, nullable=False)
     steel_coin_count = Column(Integer, default=0, nullable=False)
     __table_args__ = (
