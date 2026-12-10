@@ -104,10 +104,12 @@ def tracking_start() -> datetime.datetime:
     return _started
 
 
-def covered(start: datetime.datetime) -> bool:
+def covered(start: datetime.datetime, *, cached_only: bool = False) -> bool:
     global _started
     try:
         if _started is None:
+            if cached_only:
+                return False
             stamp = ranks.get(f"{PREFIX}:since")
             if stamp is None:
                 return False

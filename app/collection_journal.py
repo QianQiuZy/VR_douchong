@@ -2,7 +2,8 @@
 
 import logging
 import sqlite3
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ from . import config, runtime_state
 logger = logging.getLogger(__name__)
 PAYMENT_INSERT = "INSERT INTO payment_work(id,event) VALUES (?,?) ON CONFLICT(id) DO NOTHING"
 BATCH_INSERT = "INSERT INTO batch(room,token,data) VALUES(?,?,?)"
+PRIMARY_BUSY_TIMEOUT = 0.25
+_primary_lock = threading.Lock()
 
 
 def journal_path() -> Path:
@@ -32,12 +35,46 @@ def connect_journal(path: Path, *, timeout: float = 5) -> sqlite3.Connection:
         raise
 
 
+@contextmanager
+def primary_write():
+    """Serialize short SQLite writes without waiting indefinitely behind another writer."""
+    if not _primary_lock.acquire(timeout=PRIMARY_BUSY_TIMEOUT):
+        raise sqlite3.OperationalError("collector journal write timed out")
+    try:
+        yield
+    finally:
+        _primary_lock.release()
+
+
+@contextmanager
+def write_journal(path: Path | None = None):
+    path = journal_path() if path is None else path
+    with primary_write():
+        if not path.exists():
+            path.touch(mode=0o600, exist_ok=True)
+        with closing(connect_journal(path, timeout=PRIMARY_BUSY_TIMEOUT)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+
 def prepare_payments(db) -> None:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='payment_metrics_seq'").fetchone():
+        return
     db.execute("CREATE TABLE IF NOT EXISTS payment_work ("
-               "seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, event TEXT NOT NULL)")
+               "seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, event TEXT NOT NULL, "
+               "metrics_shard INTEGER, metrics_room TEXT)")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(payment_work)")}
+    if "metrics_shard" not in columns:
+        db.execute("ALTER TABLE payment_work ADD COLUMN metrics_shard INTEGER")
+    if "metrics_room" not in columns:
+        db.execute("ALTER TABLE payment_work ADD COLUMN metrics_room TEXT")
+    db.execute("CREATE INDEX payment_metrics_seq ON payment_work(metrics_shard, seq)")
 
 
 def prepare_danmaku(db) -> None:
+    # The last schema object serves as the ready marker in each SQLite file.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='batch_room_seq'").fetchone():
+        return
     db.execute("CREATE TABLE IF NOT EXISTS journal (id TEXT NOT NULL)")
     db.execute("INSERT INTO journal SELECT ? WHERE NOT EXISTS (SELECT 1 FROM journal)", (uuid4().hex,))
     db.execute("CREATE TABLE IF NOT EXISTS batch (seq INTEGER PRIMARY KEY, room INTEGER NOT NULL, "
@@ -73,9 +110,7 @@ def restore_handoff() -> None:
         if last is None:
             return
         identity, = source.execute("SELECT id FROM source").fetchone()
-        primary.touch(mode=0o600, exist_ok=True)
-        with closing(connect_journal(primary)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with write_journal(primary) as db:
             db.execute("CREATE TABLE IF NOT EXISTS shutdown_import (id TEXT PRIMARY KEY, seq INTEGER NOT NULL)")
             cursor = db.execute("SELECT seq FROM shutdown_import WHERE id=?", (identity,)).fetchone()
             prepare_payments(db)

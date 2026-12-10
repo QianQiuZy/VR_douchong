@@ -9,7 +9,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -20,12 +20,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import Audience, DanmakuBucketTarget, DanmakuCounts, PendingDanmaku, SenderBatch, danmaku_metrics, runtime_state
 from . import collection_journal, config
-from .collection_journal import BATCH_INSERT, connect_journal, journal_path, prepare_danmaku
+from .collection_journal import (
+    BATCH_INSERT, PRIMARY_BUSY_TIMEOUT, connect_journal, journal_path, prepare_danmaku,
+    primary_write, write_journal,
+)
 from .models import LiveSession, LiveSession15mStats, RoomStatsMonthly
 
 logger = logging.getLogger(__name__)
 _worker: threading.Thread | None = None
-_captures: dict[int, asyncio.Task] = {}
+_captures: dict[int, deque[PendingDanmaku]] = {}
+_capture_task: asyncio.Task | None = None
 _async_capture = False
 _stop_capture = asyncio.Event()
 
@@ -34,7 +38,7 @@ def refresh_rooms() -> None:
     path = journal_path()
     if path.exists():
         uri = f"{path.resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=PRIMARY_BUSY_TIMEOUT)) as db:
             initialized = db.execute("SELECT 1 FROM sqlite_master WHERE name='batch'").fetchone()
             rooms = {int(str(row[0]).removeprefix("u")) for row in db.execute("SELECT DISTINCT room FROM batch")} if initialized else set()
     else:
@@ -65,15 +69,11 @@ def _rows(room, pending, merge_write=False):
 
 
 def _store_batches(batches, merge_write=False) -> None:
-    _append_rows(row for room, pending in batches.items() for row in _rows(room, pending, merge_write))
+    _append_rows([row for room, pending in batches for row in _rows(room, pending, merge_write)])
 
 
 def _append_rows(rows) -> None:
-    path = journal_path()
-    path.touch(mode=0o600, exist_ok=True)
-    # The producer retries asynchronously. Do not spend an entire shutdown budget waiting on one lock.
-    with closing(connect_journal(path, timeout=0.1)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with write_journal() as db:
         prepare_danmaku(db)
         db.executemany(BATCH_INSERT, rows)
 
@@ -83,7 +83,7 @@ def capture(rooms) -> None:
     batches = {room: runtime_state.DANMAKU_PENDING[room] for room in rooms if room in runtime_state.DANMAKU_PENDING}
     if not batches:
         return
-    _store_batches(batches)
+    _store_batches(batches.items())
     runtime_state.DANMAKU_RECOVERY_ROOMS.update(batches)
     for room in batches:
         del runtime_state.DANMAKU_PENDING[room]
@@ -96,52 +96,55 @@ def start_collection() -> None:
 
 
 def schedule_capture(room_id: int) -> bool:
+    global _capture_task
     if not _async_capture:
         return False
-    if room_id in _captures:
-        return True
     pending = runtime_state.DANMAKU_PENDING.pop(room_id, None)
     if pending is None:
         return True
     runtime_state.DANMAKU_RECOVERY_ROOMS.add(room_id)
-
-    async def persist():
-        delay = 0.1
-        while True:
-            try:
-                await asyncio.to_thread(_store_batches, {room_id: pending}, True)
-                return
-            except (OSError, sqlite3.Error) as exc:
-                logger.warning("[DanmakuRecovery] 待暂存 room_id=%s error_type=%s", room_id, type(exc).__name__)
-                try:
-                    await asyncio.wait_for(_stop_capture.wait(), timeout=delay)
-                except TimeoutError:
-                    delay = min(5, delay * 2)
-                else:
-                    return pending
-
-    task = asyncio.create_task(persist(), name=f"danmaku-journal-{room_id}")
-    _captures[room_id] = task
-    task.add_done_callback(lambda _: _captures.pop(room_id, None))
+    _captures.setdefault(room_id, deque()).append(pending)
+    if _capture_task is None or _capture_task.done():
+        _capture_task = asyncio.create_task(_persist_captures(), name="danmaku-journal")
     return True
 
 
-async def stop_collection(timeout: float = config.JOURNAL_SHUTDOWN_TIMEOUT_SECONDS) -> dict[int, PendingDanmaku]:
+async def _persist_captures() -> None:
+    delay = 0.1
+    while _captures and not _stop_capture.is_set():
+        # Snapshot the FIFO heads before awaiting I/O. Appends during the write stay in the queue.
+        batches = [(room, batch) for room, queue in _captures.items() for batch in queue]
+        try:
+            await asyncio.to_thread(_store_batches, batches, True)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("[DanmakuRecovery] 待暂存 batches=%s error_type=%s", len(batches), type(exc).__name__)
+            try:
+                await asyncio.wait_for(_stop_capture.wait(), timeout=delay)
+            except TimeoutError:
+                delay = min(5, delay * 2)
+            continue
+        for room, _ in batches:
+            queue = _captures[room]
+            queue.popleft()
+            if not queue:
+                del _captures[room]
+        delay = 0.1
+
+
+async def stop_collection(
+    timeout: float = config.JOURNAL_SHUTDOWN_TIMEOUT_SECONDS,
+) -> dict[int, deque[PendingDanmaku]]:
     """Return definitely unwritten batches for the shutdown SQL fallback."""
-    global _async_capture
+    global _async_capture, _capture_task
     _async_capture = False
-    captures = _captures.copy()
-    if not captures:
-        return {}
-    _, waiting = await asyncio.wait(captures.values(), timeout=timeout)
-    _stop_capture.set()
-    if waiting:
-        # No more retries. Collect the outcome of each final SQLite attempt before handing it off.
-        await asyncio.gather(*waiting)
-    unwritten = {}
-    for room, task in captures.items():
-        if (batch := task.result()) is not None:
-            unwritten[room] = batch
+    if _capture_task is not None:
+        await asyncio.wait((_capture_task,), timeout=timeout)
+        _stop_capture.set()
+        # The final SQLite attempt must report whether its transaction committed.
+        await _capture_task
+        _capture_task = None
+    unwritten = _captures.copy()
+    _captures.clear()
     return unwritten
 
 
@@ -169,7 +172,7 @@ def _deliver(db, stream, seq, room, token, data, deadline, *, handoff=False):
 
     def checkpoint():
         if db is not None:
-            with db:
+            with (nullcontext() if handoff else primary_write()), db:
                 db.execute(f"UPDATE {table} SET {column}=? WHERE seq=?", (json.dumps(data), seq))
 
     if not data.get("merge_write") and data["counts"]["total"]:
@@ -204,14 +207,15 @@ def _deliver(db, stream, seq, room, token, data, deadline, *, handoff=False):
     else:
         done = audience is None or save(DanmakuCounts(audience=audience), "a")
     if done and db is not None:
-        with db:
+        with (nullcontext() if handoff else primary_write()), db:
             db.execute(f"DELETE FROM {table} WHERE seq=?", (seq,))
     return done
 
 
-def finish_pending(unwritten: dict[int, PendingDanmaku]) -> None:
-    """Persist each room's captured batch before its newer, still-in-memory batch."""
-    batches = [*unwritten.items(), *runtime_state.DANMAKU_PENDING.items()]
+def finish_pending(unwritten: dict[int, deque[PendingDanmaku]]) -> None:
+    """Persist all captured batches before any newer batch still in the room buffer."""
+    batches = [(room, batch) for room, queue in unwritten.items() for batch in queue]
+    batches.extend(runtime_state.DANMAKU_PENDING.items())
     if not batches:
         return
     rows = [row for room, pending in batches for row in _rows(room, pending, merge_write=True)]
@@ -289,7 +293,7 @@ def _finish_without_primary(rows) -> None:
 def replay(path: Path, deadline: float) -> None:
     """A failed room retains its order; independent rooms can continue."""
     try:
-        with closing(connect_journal(path)) as db:
+        with closing(sqlite3.connect(path, timeout=PRIMARY_BUSY_TIMEOUT)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='journal'").fetchone():
                 return
             stream, = db.execute("SELECT id FROM journal").fetchone()

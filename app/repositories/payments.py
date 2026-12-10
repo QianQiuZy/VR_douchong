@@ -174,7 +174,8 @@ def _attach(db, event, amounts, session_size, bucket_size):
         db.execute(insert(bucket).values(
             **bucket_keys, **amounts, room_id=event.room_id, month=target.month,
             start_time=target.start_time, end_time=end, payer_count=payer_count,
-            emoticon_danmaku_count=0, danmaku_user_count=0 if danmaku_metrics.covered(target.start_time) else None,
+            emoticon_danmaku_count=0,
+            danmaku_user_count=0 if danmaku_metrics.covered(target.start_time, cached_only=True) else None,
         ).on_duplicate_key_update([
             # MySQL evaluates assignments in order. Inspect the row before adding the first payment.
             ("end_time", case((has_bucket_metrics(bucket), func.greatest(bucket.end_time, end)), else_=end)),
@@ -190,56 +191,84 @@ def _daily_table(month):
             else ensure_room_live_stats_archive_table(month))
 
 
-def _project_metrics(event, month):
-    """The journal retries this phase even when the business commit already succeeded."""
-    day_table = _daily_table(month)
-    shares = event.whale_shares or ((event.uid, event.coins),)
-    uids = tuple(sorted({uid for uid, _ in shares if uid > 0}))
-    with Session.begin() as db:
-        receipt = db.get(PaymentReceipt, event.token, with_for_update=True)
+def _notify_payment_history(event, month):
+    notify_history_change(month, defer_redis=True)
+    if event.target is not None and event.target.month != month:
+        notify_history_change(event.target.month, defer_redis=True)
+
+
+def _write_base_metrics(db, event, month, day_table, registration):
+    if registration:
+        if registration.monthly.size is not None:
+            _upsert(db, RoomStatsMonthly, {"room_id": event.room_id, "month": month}, {},
+                    {"payer_count": registration.monthly.size},
+                    danmaku_user_count=_initial_monthly_danmaku_count(month))
+        steel = registration.steel_coin
+        _add_daily(db, event, day_table, 0, registration.daily.size,
+                   steel.size if steel and not steel.legacy else None)
+        if steel and steel.legacy and steel.added:
+            db.execute(text(
+                f"UPDATE `{day_table}` SET steel_coin_count=steel_coin_count+1 "
+                "WHERE room_id=:room AND date=:day"
+            ), {"room": event.room_id, "day": event.event_time.date()})
+    if day_table != RoomLiveStats.__tablename__:
+        remember_days(db, day_table, [(event.room_id, event.event_time.date())])
+        remember_month_payers(db, day_table, month, *month_range(month), room_id=event.room_id)
+        if event.steel:
+            remember_legacy_steel(db, day_table, [event.event_time.date()])
+
+
+def _initial_monthly_danmaku_count(month: str) -> int | None:
+    # The table default can query Redis during a cold start. Payments only use known coverage.
+    return 0 if danmaku_metrics.covered(danmaku_metrics.month_start(month), cached_only=True) else None
+
+
+def project_payment_metrics(event: Payment) -> None:
+    """Project idempotent Redis metrics, then acknowledge them in MySQL."""
+    month = event.event_time.strftime("%Y%m")
+    with Session() as db:
+        receipt = db.get(PaymentReceipt, event.token)
+        if receipt is None:
+            return
         base_pending = receipt.metrics_pending
         target = event.target if receipt.attachment_metrics_pending else None
-        if not base_pending and target is None:
-            return
+    if not base_pending and target is None:
+        return
 
-        registration = None
-        if uids:
-            registration = register_payer(
-                event.room_id, target.session_id if target else None, target.bucket_index if target else None,
-                uids, event.event_time.date(), month, steel_coin=bool(base_pending and event.steel),
-                strict=True, payment_token=event.token,
-            )
-        if target is not None:
+    # Never hold a MySQL connection or receipt lock while waiting for Redis. A late
+    # attachment can commit even if the same receipt's earlier projection is stalled.
+    shares = event.whale_shares or ((event.uid, event.coins),)
+    uids = tuple(sorted({uid for uid, _ in shares if uid > 0}))
+    registration = None
+    if uids:
+        registration = register_payer(
+            event.room_id, target.session_id if target else None, target.bucket_index if target else None,
+            uids, event.event_time.date(), month, steel_coin=bool(base_pending and event.steel),
+            strict=True, payment_token=event.token,
+        )
+    if base_pending:
+        record_whale_revenue(event.room_id, month, event.uid, event.coins, event.token,
+                             event.category, strict=True, shares=event.whale_shares)
+        day_table = _daily_table(month)
+
+    changed = False
+    with Session.begin() as db:
+        receipt = db.get(PaymentReceipt, event.token, with_for_update=True)
+        if target is not None and receipt.attachment_metrics_pending:
             if registration:
                 _attach(db, event, {}, registration.session.size, registration.bucket.size)
             receipt.attachment_metrics_pending = 0
-        if not base_pending:
-            return
-
-        record_whale_revenue(event.room_id, month, event.uid, event.coins, event.token,
-                             event.category, strict=True, shares=event.whale_shares)
-        if registration:
-            if registration.monthly.size is not None:
-                _upsert(db, RoomStatsMonthly, {"room_id": event.room_id, "month": month}, {},
-                        {"payer_count": registration.monthly.size})
-            steel = registration.steel_coin
-            _add_daily(db, event, day_table, 0, registration.daily.size,
-                       steel.size if steel and not steel.legacy else None)
-            if steel and steel.legacy and steel.added:
-                db.execute(text(
-                    f"UPDATE `{day_table}` SET steel_coin_count=steel_coin_count+1 "
-                    "WHERE room_id=:room AND date=:day"
-                ), {"room": event.room_id, "day": event.event_time.date()})
-        if day_table != RoomLiveStats.__tablename__:
-            remember_days(db, day_table, [(event.room_id, event.event_time.date())])
-            remember_month_payers(db, day_table, month, *month_range(month), room_id=event.room_id)
-            if event.steel:
-                remember_legacy_steel(db, day_table, [event.event_time.date()])
-        receipt.metrics_pending = 0
+            changed = True
+        if base_pending and receipt.metrics_pending:
+            _write_base_metrics(db, event, month, day_table, registration)
+            receipt.metrics_pending = 0
+            changed = True
+    if changed:
+        _notify_payment_history(event, month)
 
 
-def persist_payment(event: Payment) -> bool:
-    """Return true for a receipt owned by this event, including a committed retry."""
+def commit_payment(event: Payment) -> tuple[bool, bool]:
+    """Commit amounts and return (owns_receipt, needs_metrics)."""
     month = event.event_time.strftime("%Y%m")
     day_table = _daily_table(month)
     sc_table = SuperChatLog.__tablename__
@@ -258,18 +287,19 @@ def persist_payment(event: Payment) -> bool:
         is_new = receipt is None
         if is_new:
             if not _claim(db, event):
-                return False
+                return False, False
             receipt = PaymentReceipt(token=event.token, attached=0, metrics_pending=1,
                                      attachment_metrics_pending=0)
             db.add(receipt)
-        if event.target is not None and not receipt.attached:
+        attaching = event.target is not None and not receipt.attached
+        if attaching:
             # Duration accounting also takes the session lock before touching day rows.
             _attach(db, event, amounts, None, None)
             receipt.attached = 1
             receipt.attachment_metrics_pending = 1
         if is_new:
             _upsert(db, RoomStatsMonthly, {"room_id": event.room_id, "month": month}, {event.category: value},
-                    emoticon_danmaku_count=0)
+                    emoticon_danmaku_count=0, danmaku_user_count=_initial_monthly_danmaku_count(month))
             _add_daily(db, event, day_table, value, None, None)
             if event.blind_count:
                 _upsert(db, RoomBlindBoxMonthly, {"room_id": event.room_id, "month": month},
@@ -280,10 +310,15 @@ def persist_payment(event: Payment) -> bool:
                     "VALUES (:room, :uid, :name, :price, :message, :at)"
                 ), {"room": event.room_id, "uid": event.uid, "price": value, "at": event.event_time,
                     "name": event.sc_log[0], "message": event.sc_log[1]})
-        needs_metrics = receipt.metrics_pending or (event.target is not None and receipt.attachment_metrics_pending)
+        needs_metrics = bool(receipt.metrics_pending or (event.target is not None and receipt.attachment_metrics_pending))
+    if is_new or attaching:
+        _notify_payment_history(event, month)
+    return True, needs_metrics
+
+
+def persist_payment(event: Payment) -> bool:
+    """Synchronously persist a payment and return whether it owns a receipt."""
+    owns_receipt, needs_metrics = commit_payment(event)
     if needs_metrics:
-        _project_metrics(event, month)
-    notify_history_change(month)
-    if event.target and event.target.month != month:
-        notify_history_change(event.target.month)
-    return True
+        project_payment_metrics(event)
+    return owns_receipt

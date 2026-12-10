@@ -290,15 +290,22 @@ class ApiCache:
                     self.store.faults.record("release", exc)
 
 
-def invalidate_history(month: str | None = None) -> None:
-    """Call after commit; DB2 retains months until their refresh succeeds."""
+def queue_history_change(month: str | None = None) -> bool:
+    """Register a post-commit change for the cache builder without connecting to DB2."""
     if not config.API_CACHE_ENABLED:
-        return
+        return False
     value = normalize_month_code(month) if month else "*"
     if not value or value == month_str():
-        return
+        return False
     with _pending_history_lock:
         _pending_history.add(value)
+    return True
+
+
+def invalidate_history(month: str | None = None) -> None:
+    """Call after commit; DB2 retains months until their refresh succeeds."""
+    if not queue_history_change(month):
+        return
     from . import api_app
 
     service = getattr(api_app.app.state, "api_cache", None)

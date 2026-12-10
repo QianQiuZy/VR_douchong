@@ -167,17 +167,22 @@ def test_payment_writer_recovers_admitted_work_and_keeps_room_fifo(monkeypatch, 
 
     def unavailable(event):
         seen.append(event.token)
-        raise ConnectionError("synthetic")
+        raise OSError("synthetic MySQL failure")
 
     async def exercise():
-        monkeypatch.setattr(payment_writer, "persist_payment", unavailable)
+        monkeypatch.setattr(payment_writer, "commit_payment", unavailable)
         worker = payment_writer.PaymentWriter(workers=1, capacity=4)
         await worker.start()
         await worker.submit(events)
         await worker.close(timeout=0.05)
         assert seen and set(seen) == {events[0].token}
         replayed = []
-        monkeypatch.setattr(payment_writer, "persist_payment", lambda event: replayed.append(event.token))
+
+        def commit(event):
+            replayed.append(event.token)
+            return True, False
+
+        monkeypatch.setattr(payment_writer, "commit_payment", commit)
         next_worker = payment_writer.PaymentWriter(workers=1, capacity=4)
         await next_worker.start()
         await next_worker.close()
@@ -210,10 +215,10 @@ def test_payment_shutdown_journals_work_waiting_for_space_even_when_database_is_
         store(entries)
 
     def unavailable(_event):
-        raise ConnectionError("database unavailable")
+        raise OSError("database unavailable")
 
     monkeypatch.setattr(payment_writer, "_store", blocked_store)
-    monkeypatch.setattr(payment_writer, "persist_payment", unavailable)
+    monkeypatch.setattr(payment_writer, "commit_payment", unavailable)
 
     async def exercise():
         worker = payment_writer.PaymentWriter(workers=1, capacity=1)
@@ -239,7 +244,12 @@ def test_payment_shutdown_journals_work_waiting_for_space_even_when_database_is_
         expected = [event.token for event in events]
         assert [event.token for _, event in payment_writer._load()] == expected
         replayed = []
-        monkeypatch.setattr(payment_writer, "persist_payment", lambda event: replayed.append(event.token))
+
+        def commit(event):
+            replayed.append(event.token)
+            return True, False
+
+        monkeypatch.setattr(payment_writer, "commit_payment", commit)
         restarted = payment_writer.PaymentWriter(workers=1, capacity=1)
         await restarted.start()
         await restarted.close()
@@ -250,14 +260,19 @@ def test_payment_shutdown_journals_work_waiting_for_space_even_when_database_is_
 
 
 def test_payment_journal_drops_legacy_rnd_alias_for_gifts(monkeypatch, tmp_path):
-    from app import payment_writer
+    from contextlib import closing
+
+    from app import collection_journal, payment_writer
     from app.repositories.payments import Payment
 
     monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
     when = datetime.datetime.now()
     gift = Payment.create(1, when, 2, "gift", 1000, ("gift:tid:4:0", "gift:rnd:4:0"))
     guard = Payment.create(1, when, 2, "guard", 198000, ("guard:payflow", "guard:award:lot:2"))
-    payment_writer._store([("gift", gift), ("guard", guard)])
+    with closing(collection_journal.connect_journal(collection_journal.journal_path())) as db, db:
+        db.execute("CREATE TABLE payment_work (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, event TEXT NOT NULL)")
+        db.execute("INSERT INTO payment_work(id,event) VALUES (?,?)", ("gift", payment_writer._encode(gift)))
+    payment_writer._store([("guard", guard)])
     replayed = {ident: (event.token, tuple(event.identities)) for ident, event in payment_writer._load()}
     assert replayed == {"gift": (gift.token, gift.identities[:1]), "guard": (guard.token, guard.identities)}
 
@@ -281,11 +296,12 @@ def test_payment_shutdown_is_bounded_when_journal_cannot_be_written(monkeypatch,
 
     def persist(event):
         if mysql_down:
-            raise ConnectionError("MySQL unavailable")
+            raise OSError("MySQL unavailable")
         persisted.append(event.token)
+        return True, False
 
     monkeypatch.setattr(payment_writer, "_store", unwritable)
-    monkeypatch.setattr(payment_writer, "persist_payment", persist)
+    monkeypatch.setattr(payment_writer, "commit_payment", persist)
     events = [Payment.create(301, datetime.datetime.now(), uid, "gift", 5000, ()) for uid in (1, 2)]
 
     async def exercise():
@@ -329,6 +345,7 @@ def test_payment_writer_keeps_shard_running_after_unexpected_error(
         if stage == "persist" and event.token == first.token:
             raise error()
         persisted.append(event.token)
+        return True, False
 
     def delete_work(ident):
         deletes.append(ident)
@@ -339,7 +356,7 @@ def test_payment_writer_keeps_shard_running_after_unexpected_error(
     def reject_isolation(*_):
         raise RuntimeError()
 
-    monkeypatch.setattr(payment_writer, "persist_payment", persist)
+    monkeypatch.setattr(payment_writer, "commit_payment", persist)
     monkeypatch.setattr(payment_writer, "_delete", delete_work)
     if isolation_fails:
         monkeypatch.setattr(payment_writer, "_quarantine", reject_isolation)

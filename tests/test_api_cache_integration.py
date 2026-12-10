@@ -2145,7 +2145,7 @@ def test_shutdown_preserves_four_rooms_under_a_real_journal_write_lock(services,
     events = [payments.Payment.create(r, start, 29, "gift", 1000, ("gift:shutdown",)) for r in rooms]
 
     def commit_without_ack(event):
-        payments.persist_payment(event)
+        payments.commit_payment(event)
         raise ConnectionError("lost SQL acknowledgement")
 
     async def exercise():
@@ -2155,7 +2155,7 @@ def test_shutdown_preserves_four_rooms_under_a_real_journal_write_lock(services,
             lock.execute("BEGIN IMMEDIATE")
             with monkeypatch.context() as fault:
                 if lost_ack:
-                    fault.setattr(payment_writer, "persist_payment", commit_without_ack)
+                    fault.setattr(payment_writer, "commit_payment", commit_without_ack)
                 for event in events:
                     worker.submit_later([event])
                 await asyncio.sleep(0)
@@ -2204,7 +2204,7 @@ def test_shutdown_keeps_danmaku_order_across_a_locked_journal(services, monkeypa
             return row.danmaku_count if row else 0
 
     path = collection_journal.journal_path()
-    danmaku_recovery._store_batches({room: batch(51)} if scenario == "older_journal" else {}, True)
+    danmaku_recovery._store_batches([(room, batch(51))] if scenario == "older_journal" else [], True)
     real_save = RoomStatsMonthly.add_danmaku_counts
 
     def lost_ack(*args):
@@ -2366,6 +2366,179 @@ def test_real_permanent_sql_failure_is_quarantined_without_writing_redis(service
             assert (json.loads(body)["token"], stage, error) == (bad.token, "persist", "DataError")
     finally:
         whale_client.delete(*whale_keys[:-1])
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_payment_amounts_and_history_progress_during_redis_outage(services, monkeypatch, tmp_path, restart):
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import fakeredis
+
+    from app import DanmakuBucketTarget, api_cache, collection_journal, danmaku_metrics, payment_writer, redis_metrics
+    from app.models import PaymentReceipt
+    from app.repositories import payments, session_15m, tables
+    from conftest import _ORIG_INSPECT
+
+    store, engine, factory, _ = services
+    monkeypatch.setattr(runtime_state, "ROOMS_JSON_PATH", str(tmp_path / "rooms.json"))
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(tables, "engine", engine)
+    monkeypatch.setattr(tables, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(session_15m, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
+    monkeypatch.setattr(api_cache, "_pending_history", set())
+    monkeypatch.setattr(api_app.app.state, "api_cache", SimpleNamespace(store=store), raising=False)
+    server = fakeredis.FakeServer()
+    payers = fakeredis.FakeRedis(server=server, db=0, decode_responses=True)
+    whales = fakeredis.FakeRedis(server=server, db=1, decode_responses=True)
+    monkeypatch.setattr(redis_metrics, "_client", payers)
+    monkeypatch.setattr(whale_metrics, "_client", whales)
+
+    room, other, session_id = 2**64 - 3, 2**64 - 2, 711
+    at = datetime.datetime(2006, 3, 1, 0, 1)
+    month, target_month = "200603", "200602"
+    payers.set("vr:steel:room-cutover", at.strftime("%Y%m%d"))
+    start = at - datetime.timedelta(minutes=5)
+    target = DanmakuBucketTarget(session_id, room, target_month, 0, start, start + datetime.timedelta(minutes=15))
+    with factory.begin() as db:
+        db.add(LiveSession(id=session_id, room_id=room, start_time=start, month=target_month))
+
+    first = payments.Payment.create(room, at, 101, "super_chat", 2000, ("sc:first",),
+                                    steel=True, sc_log=("viewer", "first"))
+    attachment = replace(first, target=target)
+    following = payments.Payment.create(room, at, 102, "gift", 3500, ("gift:next",), target=target)
+    other_room = payments.Payment.create(other, at, 201, "super_chat", 7000, ("sc:other",),
+                                         steel=True, sc_log=("viewer", "other"))
+    duplicate = replace(first, token=uuid.uuid4().hex)
+    redis_entered = threading.Event()
+    fail_attempt = threading.Event()
+    redis_failed = threading.Event()
+    redis_ready = threading.Event()
+    history_ready = threading.Event()
+    history_commits = []
+    projected = []
+    register = payments.register_payer
+    notify = payments.notify_history_change
+    mark_history = store.mark_history_changed
+
+    def fail_redis(room_id, sid, bucket, uids, *args, **kwargs):
+        if not redis_ready.is_set():
+            redis_entered.set()
+            assert fail_attempt.wait(5)
+            redis_failed.set()
+            raise redis.ConnectionError("injected payer Redis outage")
+        projected.append((room_id, sid, uids))
+        return register(room_id, sid, bucket, uids, *args, **kwargs)
+
+    def observe_history(changed_month, *, defer_redis):
+        # A separate connection sees the committed amount and later the committed metric counts.
+        with factory() as db:
+            row = db.get(RoomStatsMonthly, (room, month))
+            parent = db.get(LiveSession, session_id)
+            history_commits.append((changed_month, row.super_chat, row.payer_count, parent.super_chat))
+        notify(changed_month, defer_redis=defer_redis)
+
+    def fail_history(changed_month):
+        if not history_ready.is_set():
+            raise AssertionError("payment stages must leave the DB2 I/O to the cache builder")
+        return mark_history(changed_month)
+
+    def fail_coverage(*_):
+        raise AssertionError("cold danmaku coverage must not contact Redis from the payment thread")
+
+    monkeypatch.setattr(payments, "register_payer", fail_redis)
+    monkeypatch.setattr(payments, "notify_history_change", observe_history)
+    monkeypatch.setattr(store, "mark_history_changed", fail_history)
+    monkeypatch.setattr(danmaku_metrics.ranks, "get", fail_coverage)
+
+    async def exercise():
+        worker = payment_writer.PaymentWriter(workers=1, capacity=1)
+        await worker.start()
+        try:
+            async with asyncio.timeout(6):
+                await worker.submit([first])
+                assert await asyncio.to_thread(redis_entered.wait, 3)
+                assert history_commits == [(month, Decimal("2"), 0, Decimal("0"))]
+                # An attachment for this very receipt can commit while Redis is still waiting.
+                await worker.submit([attachment])
+                await worker.queues[0].join()
+                assert history_commits[-2:] == [(month, Decimal("2"), 0, Decimal("2")),
+                                                (target_month, Decimal("2"), 0, Decimal("2"))]
+                fail_attempt.set()
+                assert await asyncio.to_thread(redis_failed.wait, 2)
+                await worker.submit([following])
+                await worker.submit([other_room])
+                await worker.submit([duplicate])
+                await worker.queues[0].join()
+
+            assert worker.pending == {room: 3, other: 1}
+            assert worker.metrics_queues[0].qsize() <= 1
+            with closing(sqlite3.connect(collection_journal.journal_path())) as db:
+                assert db.execute("SELECT COUNT(*),COUNT(metrics_shard) FROM payment_work").fetchone() == (4, 4)
+            with factory() as db:
+                main = db.get(RoomStatsMonthly, (room, month))
+                peer = db.get(RoomStatsMonthly, (other, month))
+                assert (main.gift, main.super_chat, main.payer_count) == (Decimal("3.5"), Decimal("2"), 0)
+                assert (peer.super_chat, peer.payer_count) == (Decimal("7"), 0)
+                assert db.get(PaymentReceipt, duplicate.token) is None
+                receipt = db.get(PaymentReceipt, first.token)
+                assert (receipt.metrics_pending, receipt.attachment_metrics_pending) == (1, 1)
+            assert len(history_commits) == 6
+            assert api_cache._pending_history == {month, target_month}
+            assert not projected
+            history_ready.set()
+            api_cache._flush_history_notifications(store)
+            revisions = {key: store.history_revision(key) for key in (month, target_month)}
+            assert all(revisions.values())
+
+            if restart:
+                await asyncio.wait_for(worker.close(timeout=0.03), timeout=2)
+                assert not collection_journal.handoff_path().exists()
+                assert len(payment_writer._load()) == 4
+                worker = payment_writer.PaymentWriter(workers=3, capacity=1)
+                await worker.start()
+                assert worker.pending == {room: 3, other: 1}
+            redis_ready.set()
+        finally:
+            fail_attempt.set()
+            redis_ready.set()
+            await worker.close(timeout=5)
+
+        assert not worker.pending
+        assert payment_writer._load() == []
+        assert len(history_commits) == 12
+        api_cache._flush_history_notifications(store)
+        assert all(store.history_revision(key) != revision for key, revision in revisions.items())
+
+    try:
+        asyncio.run(exercise())
+        assert [(sid, uids) for rid, sid, uids in projected if rid == room] == [
+            (None, (101,)), (session_id, (101,)), (session_id, (102,)),
+        ]
+        with factory() as db:
+            for row in (db.get(RoomStatsMonthly, (room, month)), db.get(LiveSession, session_id),
+                        db.get(LiveSession15mStats, (session_id, 0))):
+                assert (row.gift, row.super_chat, row.payer_count) == (Decimal("3.5"), Decimal("2"), 2)
+            assert db.execute(text(
+                "SELECT room_id,gift,super_chat,payer_count,steel_coin_count FROM room_live_stats_200603 ORDER BY room_id"
+            )).all() == [(room, Decimal("3.5"), Decimal("2"), 2, 1), (other, Decimal("0"), Decimal("7"), 1, 1)]
+            assert db.scalar(text("SELECT COUNT(*) FROM super_chat_log_200603")) == 2
+            for event in (first, following, other_room):
+                receipt = db.get(PaymentReceipt, event.token)
+                assert (receipt.metrics_pending, receipt.attachment_metrics_pending) == (0, 0)
+        assert payers.smembers(f"vr:payer:bucket:{session_id}:0") == {"101", "102"}
+        assert payers.smembers(f"vr:steel:20060301:{room}") == {"101"}
+        assert whale_metrics.get_live_whale_metrics(room, month).total_revenue == 5500
+        assert whale_metrics.get_live_whale_metrics(other, month).total_revenue == 7000
+    finally:
+        payers.close()
+        whales.close()
+        with engine.begin() as db:
+            db.execute(text("DROP TABLE IF EXISTS room_live_stats_200603, super_chat_log_200603"))
 
 
 def test_real_payment_takes_session_lock_before_the_day_row(services, monkeypatch):
