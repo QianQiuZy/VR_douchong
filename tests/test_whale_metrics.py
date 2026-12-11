@@ -166,7 +166,6 @@ def test_current_route_exposes_live_whale_dependency(monkeypatch, gift_module) -
     assert response.status_code == 200
     assert response.json()[0]["whale_dependency"] == {
         "status": "live",
-        "source": "redis",
         "top1": 0.7564,
         "top5": 0.9999,
         "top10": 0.9999,
@@ -192,7 +191,6 @@ def test_historical_route_helper_prefers_archived_mysql_values(monkeypatch) -> N
     # Then: the archived values are returned from MySQL.
     assert payload == {
         "status": "archived",
-        "source": "mysql",
         "top1": 0.0759,
         "top5": 0.1826,
         "top10": 0.2375,

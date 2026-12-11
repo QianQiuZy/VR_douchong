@@ -44,6 +44,9 @@ from app.database import ApiBudgetConnection
 from app.repositories.tables import month_str
 
 
+ANNUAL_OMITTED_FIELDS = {"danmaku", "whale_dependency", "danmaku_user_count", "danmaku_dependency"}
+
+
 @pytest.fixture(autouse=True)
 def isolate_whale_metrics(monkeypatch):
     monkeypatch.setattr(api_app, "get_live_whale_metrics", lambda *_: None)
@@ -144,7 +147,7 @@ def annual_room(store, year, rid):
     return next(row for row in json.loads(gzip.decompress(store.read_year(year))) if row["room_id"] == rid)
 
 
-def test_annual_totals_duration_snapshot_fields_and_missing_danmaku(annual_cache):
+def test_annual_totals_duration_and_snapshot_fields(annual_cache):
     state = annual_cache
     row = annual_room(state.cache.store, "2020", state.rid)
     assert row["gift"] == 30.3
@@ -152,8 +155,8 @@ def test_annual_totals_duration_snapshot_fields_and_missing_danmaku(annual_cache
     assert row["live_duration"] == "28:00:00" and row["effective_days"] == 2
     assert row["blind_box_count"] == 300 and row["blind_box_profit"] == 1.1
     assert row["year"] == "2020" and "month" not in row
-    assert row["whale_dependency"] is row["payer_count"] is row["steel_coin_count"] is None
-    assert row["danmaku"] == {"total": 20, "emoticon": 6, "captain": 4, "normal": None, "admiral": None, "governor": None}
+    assert row["payer_count"] is row["steel_coin_count"] is None
+    assert ANNUAL_OMITTED_FIELDS.isdisjoint(row)
     assert row["attention"] == 12345 and row["status"] == 0 and row["title"] == ""
     assert row["live_time"] == "0000-00-00 00:00:00"
     assert all(row[field] is None for field in ("guard_1", "guard_2", "guard_3", "fans_count"))
@@ -180,8 +183,7 @@ def test_current_year_uses_latest_runtime_and_never_includes_future_months(annua
     })
     row = next(row for row in rows if row["room_id"] == state.rid)
     assert row["gift"] == 5 and row["live_duration"] == "02:00:00"
-    assert row["danmaku"]["total"] == 1
-    assert row["danmaku"]["emoticon"] is None
+    assert ANNUAL_OMITTED_FIELDS.isdisjoint(row)
     assert (row["status"], row["title"], row["guard_1"], row["fans_count"]) == (1, "Live", 12, 99)
 
 
@@ -195,6 +197,7 @@ def test_annual_http_is_redis_only_and_retains_monthly_queries(annual_cache, mon
             assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
             row = next(row for row in result.json() if row["room_id"] == state.rid)
             assert row["year"] == "2020" and row["gift"] == 30.3
+            assert ANNUAL_OMITTED_FIELDS.isdisjoint(row)
             assert ("content-encoding" in result.headers) == (encoding == "gzip")
         monthly = client.get("/gift/by_month?month=202001")
         assert monthly.status_code == 200
@@ -204,6 +207,7 @@ def test_annual_http_is_redis_only_and_retains_monthly_queries(annual_cache, mon
         empty = client.get("/gift/by_month?year=1800")
         assert empty.status_code == 200
         assert all(row["year"] == "1800" and row["gift"] == 0 and row["status"] == 0 for row in empty.json())
+        assert all(ANNUAL_OMITTED_FIELDS.isdisjoint(row) for row in empty.json())
         assert set(state.cache.store.client.scan_iter(match=state.cache.store.key("generation:*"))) == before
 
 
@@ -432,7 +436,9 @@ def test_annual_diagnostic_route_still_uses_cache_and_validates_year(annual_cach
     with TestClient(app) as client:
         result = client.get("/gift/by_month?year=2020")
         assert result.status_code == 200
-        assert next(row for row in result.json() if row["room_id"] == state.rid)["gift"] == 30.3
+        row = next(row for row in result.json() if row["room_id"] == state.rid)
+        assert row["gift"] == 30.3
+        assert ANNUAL_OMITTED_FIELDS.isdisjoint(row)
         assert client.get("/gift/by_month?year=2020&month=202001").status_code == 400
         app.state.api_cache = None
         assert client.get("/gift/by_month?year=2020").status_code == 503
@@ -494,15 +500,16 @@ def test_get_cache_never_uses_sql_or_report_gate(store, monkeypatch):
     gate.release()
 
 
-def test_cached_light_gift_only_omits_four_fields_and_is_exclusive_to_gift(store, monkeypatch):
+def test_cached_light_gift_only_omits_danmaku_and_whale_dependency(store, monkeypatch):
     prepare(store)
-    omitted = {"danmaku", "danmaku_user_count", "danmaku_dependency", "whale_dependency"}
+    omitted = {"danmaku", "whale_dependency"}
 
     with app_client(store, monkeypatch) as client:
         full = client.get("/gift")
         assert full.status_code == 200
         rows = full.json()
         assert rows and all(omitted <= row.keys() for row in rows)
+        assert all({key for key in row if "danmaku" in key} == {"danmaku"} for row in rows)
         expected = [{key: value for key, value in row.items() if key not in omitted} for row in rows]
 
         for option in ("1", "true", "0", "false", "yes", ""):
@@ -527,12 +534,25 @@ def test_cached_summaries_round_whale_ratios(store, monkeypatch):
             assert response.status_code == 200
             assert response.json()[0]["whale_dependency"] == {
                 "status": "live",
-                "source": "redis",
                 "top1": 0.0759,
                 "top5": 0.0759,
                 "top10": 0.0759,
                 "top1_percent": 0.0759,
             }
+
+
+def test_previous_cache_payload_contract_is_unavailable_until_prewarm(store, monkeypatch):
+    value = snapshot(store)
+    old_rows = [{"danmaku_user_count": 1, "danmaku_dependency": {"source": "redis"}}]
+    store.publish(value.month, {"/gift": encode(old_rows)}, value.stamp)
+    store.client.set(store.key("ready"), store.owner, ex=60)
+
+    with app_client(store, monkeypatch) as client:
+        assert client.get("/gift").status_code == 503
+        prepare(store, value)
+        response = client.get("/gift")
+        assert response.status_code == 200
+        assert all({key for key in row if "danmaku" in key} == {"danmaku"} for row in response.json())
 
 
 @pytest.mark.parametrize("historical", [False, True])
@@ -543,7 +563,10 @@ def test_cached_live_sessions_include_15m_stats_only_when_requested(store, monke
         {"id": 1, "room_id": rid, "start_time": datetime.datetime(1900, 1, 1), "end_time": None},
     ]
     value.tables["live_session_15m_stats"] = [
-        {"session_id": 1, "room_id": rid, "bucket_index": 0, "danmaku_count": 42},
+        {
+            "session_id": 1, "room_id": rid, "bucket_index": 0,
+            "danmaku_count": 42, "emoticon_danmaku_count": 4, "danmaku_user_count": 17,
+        },
     ]
     prepare(store, value)
     params = {"room_id": rid, "month": value.month}
@@ -553,6 +576,23 @@ def test_cached_live_sessions_include_15m_stats_only_when_requested(store, monke
         assert default.status_code == 200
         rows = default.json()["sessions"]
         assert len(rows) == 1 and "stats_15m" not in rows[0]
+        assert {key for key in rows[0] if "danmaku" in key} == {"danmaku"}
+        assert rows[0]["danmaku"] == {
+            "total": 0,
+            "emoticon": None,
+            "captain": None,
+            "admiral": None,
+            "governor": None,
+            "normal": None,
+            "user_count": None,
+            "dependency": {
+                "status": "unavailable",
+                "top1": None,
+                "top5": None,
+                "top10": None,
+                "top1_percent": None,
+            },
+        }
 
         for option in ("0", "false", "yes"):
             response = client.get("/gift/live_sessions", params={**params, "stats_15m": option})
@@ -565,7 +605,17 @@ def test_cached_live_sessions_include_15m_stats_only_when_requested(store, monke
             session = response.json()["sessions"][0]
             buckets = session.pop("stats_15m")
             assert session == rows[0]
-            assert len(buckets) == 1 and buckets[0]["danmaku_count"] == 42
+            assert len(buckets) == 1
+            assert {key for key in buckets[0] if "danmaku" in key} == {"danmaku"}
+            assert buckets[0]["danmaku"] == {
+                "total": 42,
+                "emoticon": 4,
+                "captain": None,
+                "admiral": None,
+                "governor": None,
+                "normal": None,
+                "user_count": 17,
+            }
 
 
 def test_per_ip_limit_is_shared_across_routes_and_clients(store, monkeypatch):

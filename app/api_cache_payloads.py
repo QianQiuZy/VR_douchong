@@ -16,6 +16,7 @@ from .api_cache_http import (
 from .api_cache_source import Snapshot
 from .api_cache_store import encode
 from .repositories.tables import month_str
+from .whale_metrics import whale_dependency_payload
 
 
 def daily_aggregates(rows: list[dict]) -> dict[int, tuple[int, int, int]]:
@@ -60,6 +61,7 @@ def summaries(
     out = []
     for rid in sorted(rooms):
         row = monthly.get(rid, {})
+        metrics_row = SimpleNamespace(**row) if row else None
         bb = blind.get(rid, {})
         room = info.get(rid, {})
         duration, days, steel = aggregates.get(rid, (0, 0, 0))
@@ -100,23 +102,13 @@ def summaries(
                 for name in ("guard_1", "guard_2", "guard_3")
             },
             "fans_count": runtime_state.FANS_COUNT.get(rid, 0) if current else None,
-            "danmaku": api_app._monthly_danmaku_payload(
-                SimpleNamespace(**row) if row else None
+            "danmaku": danmaku_metrics.monthly_report(
+                metrics_row, rid, month, current=current, empty=empty
             ),
-            **danmaku_metrics.monthly_report(SimpleNamespace(**row), rid, month, current=current, empty=empty),
             "whale_dependency": (
-                {
-                    "status": "unavailable",
-                    "source": "redis",
-                    "top1": None,
-                    "top5": None,
-                    "top10": None,
-                    "top1_percent": None,
-                }
+                whale_dependency_payload(None, "unavailable")
                 if empty
-                else api_app._whale_dependency_for_room(
-                    SimpleNamespace(**row) if row else None, rid, month
-                )
+                else api_app._whale_dependency_for_room(metrics_row, rid, month)
             ),
         }
         if current:
@@ -140,19 +132,16 @@ def year_summaries(year: str, base: dict, inputs: dict, *, empty: bool = False) 
     monthly = defaultdict(dict)
     blind = defaultdict(list)
     aggregates = defaultdict(lambda: [0, 0])
-    active = defaultdict(set)
     rooms = set(room_config.get_room_ids())
     for row in base["room_stats_monthly"]:
         if selected(row["month"]):
             rid = int(row["room_id"])
             monthly[rid][row["month"]] = row
-            active[rid].add(row["month"])
             rooms.add(rid)
     for row in base["room_blind_box_monthly"]:
         if selected(row["month"]):
             rid = int(row["room_id"])
             blind[rid].append(row)
-            active[rid].add(row["month"])
             rooms.add(rid)
     for month, (daily, session_rooms) in inputs.items():
         if not selected(month):
@@ -160,27 +149,13 @@ def year_summaries(year: str, base: dict, inputs: dict, *, empty: bool = False) 
         for rid, (seconds, days, _steel) in daily.items():
             aggregates[rid][0] += seconds
             aggregates[rid][1] += days
-        for rid in daily.keys() | session_rooms:
-            active[rid].add(month)
-            rooms.add(rid)
+        rooms.update(daily, session_rooms)
     out = []
     for rid in sorted(rooms):
         rows = list(monthly[rid].values())
         room = info.get(rid, {})
         live = runtime_state.LIVE_INFO.get(rid, {}).copy() if current else {}
         guards = (runtime_state.GUARD_COUNTS.get(rid, {}) or {}).copy() if current else {}
-        danmaku = {}
-        for name, column in (
-            ("total", "danmaku_count"), ("captain", "captain_danmaku_count"),
-            ("admiral", "admiral_danmaku_count"), ("governor", "governor_danmaku_count"),
-            ("normal", "normal_danmaku_count"),
-            ("emoticon", "emoticon_danmaku_count"),
-        ):
-            counts = [monthly[rid].get(month, {}).get(column) for month in active[rid]]
-            danmaku[name] = (
-                sum(int(value) for value in counts)
-                if counts and all(value is not None for value in counts) else None
-            )
         seconds, days = aggregates[rid]
         out.append({
             "room_id": rid,
@@ -208,10 +183,6 @@ def year_summaries(year: str, base: dict, inputs: dict, *, empty: bool = False) 
                 for field in ("guard_1", "guard_2", "guard_3")
             },
             "fans_count": runtime_state.FANS_COUNT.get(rid, 0) if current else None,
-            "danmaku": danmaku,
-            "whale_dependency": None,
-            "danmaku_user_count": None,
-            "danmaku_dependency": None,
         })
     return out
 
@@ -245,7 +216,7 @@ class PayloadBuilder:
         }
         if month == month_str():
             values[GIFT_PATH] = encode(rows)
-            omitted = {"danmaku", "danmaku_user_count", "danmaku_dependency", "whale_dependency"}
+            omitted = {"danmaku", "whale_dependency"}
             values[GIFT_LIGHT_CACHE_PATH] = encode(
                 [{key: value for key, value in row.items() if key not in omitted} for row in rows]
             )
@@ -378,11 +349,6 @@ class PayloadBuilder:
                         "guard",
                         "super_chat",
                         "blind_box_count",
-                        "captain_danmaku_count",
-                        "admiral_danmaku_count",
-                        "governor_danmaku_count",
-                        "normal_danmaku_count",
-                        "emoticon_danmaku_count",
                         "start_guard_1",
                         "start_guard_2",
                         "start_guard_3",
@@ -414,14 +380,12 @@ class PayloadBuilder:
                     start_time=api_app._format_optional_timestamp(row["start_time"]),
                     end_time=api_app._format_optional_timestamp(row["end_time"]),
                     payer_count=row.get("payer_count") or 0,
-                    danmaku_count=row.get("danmaku_count") or 0,
+                    danmaku=danmaku_metrics.session_report(SimpleNamespace(**row)),
                     blind_box_profit=api_app._profit_display(
                         row.get("blind_box_profit")
                     ),
                     avg_concurrency=rounded_concurrency(value["avg_concurrency"]),
                     current_concurrency=concurrency,
-                    **danmaku_metrics.report(SimpleNamespace(**row), f"session:{row['id']}",
-                                             live=row["end_time"] is None or row.get("danmaku_status") == "pending"),
                 )
                 sessions.append(value)
                 sessions_with_stats.append({

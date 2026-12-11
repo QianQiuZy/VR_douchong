@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import logging
 from dataclasses import dataclass, replace
+from typing import TypedDict
 
 import redis
 from redis.backoff import NoBackoff
@@ -38,6 +39,29 @@ RATIOS = {
     "top1_percent": "danmaku_top1pct_ratio",
 }
 COLUMNS = ("danmaku_user_count", "danmaku_status", *RATIOS.values())
+
+
+class DanmakuDependencyPayload(TypedDict):
+    status: str
+    top1: float | None
+    top5: float | None
+    top10: float | None
+    top1_percent: float | None
+
+
+class DanmakuCountsPayload(TypedDict):
+    total: int | None
+    emoticon: int | None
+    captain: int | None
+    admiral: int | None
+    governor: int | None
+    normal: int | None
+    user_count: int | None
+
+
+class DanmakuPayload(DanmakuCountsPayload):
+    dependency: DanmakuDependencyPayload
+
 
 # A room's frozen batches are always replayed in order. The token makes a lost
 # response safe to retry, including after DB3 succeeded and DB4 timed out.
@@ -253,14 +277,43 @@ def ratio_values(summary: dict) -> dict:
     return {name: int(summary[f"{name}_count"]) / total if total else None for name in RATIOS}
 
 
-def report(row, scope: str, *, live: bool, zero: bool = False, partial: bool = False) -> dict:
+def _counts_payload(row, *, default_total: int | None) -> DanmakuCountsPayload:
+    def optional_int(name: str) -> int | None:
+        value = row.get(name) if isinstance(row, dict) else getattr(row, name, None)
+        return int(value) if value is not None else None
+
+    total = optional_int("danmaku_count")
+    return {
+        "total": default_total if total is None else total,
+        "emoticon": optional_int("emoticon_danmaku_count"),
+        "captain": optional_int("captain_danmaku_count"),
+        "admiral": optional_int("admiral_danmaku_count"),
+        "governor": optional_int("governor_danmaku_count"),
+        "normal": optional_int("normal_danmaku_count"),
+        "user_count": optional_int("danmaku_user_count"),
+    }
+
+
+def bucket_payload(row: dict) -> DanmakuCountsPayload:
+    return _counts_payload(row, default_total=0)
+
+
+def report(
+    row,
+    scope: str,
+    *,
+    live: bool,
+    zero: bool = False,
+    partial: bool = False,
+    default_total: int | None = None,
+) -> DanmakuPayload:
     """Render archived SQL rows and live Redis snapshots using one contract."""
-    count = getattr(row, "danmaku_user_count", None)
+    counts = _counts_payload(row, default_total=default_total)
+    count = counts["user_count"]
     stored = getattr(row, "danmaku_status", None)
-    status, source = "unavailable", "mysql"
+    status = "unavailable"
     ratios = dict.fromkeys(RATIOS)
     if live:
-        source = "redis"
         try:
             data = snapshot(scope)
             if data:
@@ -280,21 +333,38 @@ def report(row, scope: str, *, live: bool, zero: bool = False, partial: bool = F
     elif stored in ("archived", "partial"):
         status = stored
         ratios = {name: getattr(row, column, None) for name, column in RATIOS.items()}
-    dependency = {
-        "status": status,
-        "source": source,
-        **{k: None if v is None else round(float(v), 4) for k, v in ratios.items()},
+
+    def ratio(name: str) -> float | None:
+        value = ratios[name]
+        return None if value is None else round(float(value), 4)
+
+    counts["user_count"] = count
+    return {
+        **counts,
+        "dependency": {
+            "status": status,
+            "top1": ratio("top1"),
+            "top5": ratio("top5"),
+            "top10": ratio("top10"),
+            "top1_percent": ratio("top1_percent"),
+        },
     }
-    return {"danmaku_user_count": count, "danmaku_dependency": dependency}
 
 
-def monthly_report(row, room_id: int, month: str, *, current: bool, empty: bool = False) -> dict:
+def monthly_report(
+    row, room_id: int, month: str, *, current: bool, empty: bool = False
+) -> DanmakuPayload:
     live = not empty and (current or getattr(row, "danmaku_status", None) == "collecting")
     full_period = live and covered(month_start(month))
     zero = full_period and not getattr(row, "danmaku_count", 0)
     return report(
         row, f"month:{month}:{room_id}", live=live, zero=zero, partial=live and not full_period
     )
+
+
+def session_report(row) -> DanmakuPayload:
+    live = row.end_time is None or getattr(row, "danmaku_status", None) == "pending"
+    return report(row, f"session:{row.id}", live=live, default_total=0)
 
 
 @dataclass(frozen=True, slots=True)

@@ -85,12 +85,12 @@ def test_missing_coverage_and_zero_keep_separate_contracts(monkeypatch):
     row = SimpleNamespace(danmaku_count=0, danmaku_user_count=0)
     assert dm.settle(row, "session:1", start)
     result = dm.report(row, "session:1", live=False)
-    assert result["danmaku_user_count"] == 0
-    assert result["danmaku_dependency"]["status"] == "archived"
-    assert result["danmaku_dependency"]["top1"] is None
+    assert result["user_count"] == 0
+    assert result["dependency"]["status"] == "archived"
+    assert result["dependency"]["top1"] is None
     legacy = dm.report(SimpleNamespace(), "session:2", live=False)
-    assert legacy["danmaku_user_count"] is None
-    assert legacy["danmaku_dependency"]["status"] == "unavailable"
+    assert legacy["user_count"] is None
+    assert legacy["dependency"]["status"] == "unavailable"
     batch = dm.SenderBatch(Counter({42: 2, 0: 1}))
     assert (
         dm.record(dm.Scope("session:3", start - datetime.timedelta(hours=1)), batch).count is None
@@ -98,10 +98,15 @@ def test_missing_coverage_and_zero_keep_separate_contracts(monkeypatch):
     row = SimpleNamespace(danmaku_count=5, danmaku_user_count=None)
     assert dm.settle(row, "session:3", start - datetime.timedelta(hours=1))
     assert dm.report(row, "session:3", live=False) == {
-        "danmaku_user_count": None,
-        "danmaku_dependency": {
+        "total": 5,
+        "emoticon": None,
+        "captain": None,
+        "admiral": None,
+        "governor": None,
+        "normal": None,
+        "user_count": None,
+        "dependency": {
             "status": "partial",
-            "source": "mysql",
             "top1": 0.6667,
             "top5": 0.6667,
             "top10": 0.6667,
@@ -121,7 +126,7 @@ def test_lost_rank_never_rebuilds_incorrect_ratios_or_erases_db3_count(monkeypat
         assert dm.ranks.delete(f"{dm.PREFIX}:rank:{key}") == 1
         row = SimpleNamespace(danmaku_user_count=1, danmaku_count=4)
         # Loss is visible even before the next event and when replaying a prior batch.
-        assert dm.report(row, key, live=True)["danmaku_dependency"]["top1"] is None
+        assert dm.report(row, key, live=True)["dependency"]["top1"] is None
         assert dm.record(scope, batch) == dm.Audience(1, 4)
         assert dm.record(scope, dm.SenderBatch(Counter({42: 1}))) == dm.Audience(1, 5)
         row.danmaku_count = 5
@@ -129,9 +134,14 @@ def test_lost_rank_never_rebuilds_incorrect_ratios_or_erases_db3_count(monkeypat
         settlement.committed()
         for live in (True, False):
             result = dm.report(row, key, live=live)
-            assert result["danmaku_user_count"] == 1
-            assert result["danmaku_dependency"]["status"] == "partial"
-            assert all(result["danmaku_dependency"][field] is None for field in dm.RATIOS)
+            assert result["user_count"] == 1
+            assert result["dependency"] == {
+                "status": "partial",
+                "top1": None,
+                "top5": None,
+                "top10": None,
+                "top1_percent": None,
+            }
     unknown = dm.Scope("session:unattributed", start)
     assert dm.record(unknown, dm.SenderBatch(Counter({0: 4}))) == dm.Audience(0, 4)
     assert "rank_partial" not in dm.snapshot(unknown.key)

@@ -170,7 +170,18 @@ def services(monkeypatch):
 def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
     services, monkeypatch
 ):
-    store, engine, _Session, _start = services
+    store, engine, Session, _start = services
+    historical_start = datetime.datetime(1900, 1, 2)
+    historical_end = historical_start + datetime.timedelta(minutes=15)
+    with Session.begin() as sql:
+        sql.add(LiveSession(
+            id=2, room_id=111111, month="190001",
+            start_time=historical_start, end_time=historical_end, danmaku_count=4,
+        ))
+        sql.add(LiveSession15mStats(
+            session_id=2, bucket_index=0, room_id=111111, month="190001",
+            start_time=historical_start, end_time=historical_end, danmaku_count=4,
+        ))
     statements = []
 
     class ObservedConnection(BudgetConnection):
@@ -186,8 +197,12 @@ def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
     cache.prewarm()
     paths = [
         "/gift",
+        "/gift?light=1",
+        "/gift?light=true",
         "/gift/by_month",
         "/gift/live_sessions?room_id=111111",
+        "/gift/live_sessions?room_id=111111&stats_15m=1",
+        "/gift/live_sessions?room_id=111111&month=190001&stats_15m=1",
         "/gift/attention?room_id=111111",
         "/gift/sc?room_id=111111",
         "/gift/by_month?month=190001",
@@ -195,7 +210,11 @@ def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
     ]
     monkeypatch.setattr(config, "API_CACHE_ENABLED", False)
     with TestClient(api_app.app) as legacy:
-        original = [legacy.get(path).json() for path in paths]
+        original = {}
+        for path in paths:
+            response = legacy.get(path)
+            assert response.status_code == 200, path
+            original[path] = response.json()
     app = FastAPI()
     app.router.routes.extend(api_app.app.router.routes)
     app.state.api_cache = cache
@@ -206,10 +225,16 @@ def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
     )
     before = len(statements)
     with TestClient(app, client=("203.0.113.1", 123)) as client:
-        cached = [client.get(path).json() for path in paths]
-    assert cached == original
-    room = next(row for row in cached[0] if row["room_id"] == 111111)
+        for path, expected in original.items():
+            response = client.get(path)
+            assert response.status_code == 200, path
+            assert response.json() == expected, path
+    room = next(row for row in original["/gift"] if row["room_id"] == 111111)
     assert (room["live_duration"], room["effective_days"]) == ("04:00:00", 0)
+    assert room["danmaku"]["total"] == 9
+    hot_history = original["/gift/live_sessions?room_id=111111&month=190001&stats_15m=1"]["sessions"]
+    assert len(hot_history) == 1 and hot_history[0]["danmaku"]["total"] == 4
+    assert hot_history[0]["stats_15m"][0]["danmaku"]["total"] == 4
     assert len(statements) == before
     assert (
         max(
@@ -304,8 +329,9 @@ def test_real_annual_cache_totals_and_history_changes_add_no_http_sql(services, 
             assert result.status_code == 200
             row = next(row for row in result.json() if row["room_id"] == 111111)
             assert row["gift"] == 30.3 and row["live_duration"] == "06:00:00"
-            assert row["effective_days"] == 1 and row["danmaku"]["total"] == 30
-            assert row["payer_count"] is row["whale_dependency"] is row["steel_coin_count"] is None
+            assert row["effective_days"] == 1
+            assert row["payer_count"] is row["steel_coin_count"] is None
+            assert {"danmaku", "whale_dependency", "danmaku_user_count", "danmaku_dependency"}.isdisjoint(row)
             assert row["year"] == "2001" and "month" not in row
             assert len(statements) == before
             cache.refresh_hot()
@@ -449,7 +475,7 @@ def test_real_crossmonth_session_stays_cached_before_and_after_late_archive(cros
     rows = payload()["sessions"]
     assert {row["title"] for row in rows} == {"archived", "cross-month"}
     live = next(row for row in rows if row["title"] == "cross-month")
-    assert live["end_time"] is None and live["stats_15m"][0]["normal_danmaku_count"] == 42
+    assert live["end_time"] is None and live["stats_15m"][0]["danmaku"]["normal"] == 42
     end = datetime.datetime(2001, 2, 1, 0, 30)
     live_sessions.close_session_by_id(LiveSession, 12, end)
     live_session_snapshots.update_end_counts(LiveSession, 12, guard_1=7)
@@ -517,8 +543,9 @@ def test_real_late_danmaku_updates_archived_bucket_without_shadowing_totals(
     body = cache.store.read("200101", LIVE_SESSIONS_WITH_STATS_CACHE_PATH, 111111)
     payload = json.loads(gzip.decompress(body))
     bucket = next(row for row in payload["sessions"] if row["title"] == "archived")["stats_15m"][0]
-    assert (bucket["gift"], bucket["guard"], bucket["danmaku_count"], bucket["normal_danmaku_count"]) == (6, 3, 105, 47)
-    assert bucket["emoticon_danmaku_count"] == 11
+    danmaku = bucket["danmaku"]
+    assert (bucket["gift"], bucket["guard"], danmaku["total"], danmaku["normal"]) == (6, 3, 105, 47)
+    assert danmaku["emoticon"] == 11
 
 
 @pytest.mark.parametrize(("prior_total", "expected"), [(5, None), (0, 2)])
@@ -734,12 +761,12 @@ def test_real_session_merge_tolerates_legacy_columns_and_deduplicates_hot_correc
     assert len(rows) == 2
     old = next(row for row in rows if row["title"] == "archived")
     hot = next(row for row in rows if row["title"] == "cross-month")
-    assert old["normal_danmaku_count"] is None
-    assert old["stats_15m"][0]["normal_danmaku_count"] is None
-    assert hot["gift"] == 9 and hot["normal_danmaku_count"] == 42
+    assert old["danmaku"]["normal"] is None
+    assert old["stats_15m"][0]["danmaku"]["normal"] is None
+    assert hot["gift"] == 9 and hot["danmaku"]["normal"] == 42
     assert [bucket["bucket_index"] for bucket in hot["stats_15m"]] == [0, 1]
     assert hot["stats_15m"][0]["gift"] == 9
-    assert hot["stats_15m"][0]["normal_danmaku_count"] == 42
+    assert hot["stats_15m"][0]["danmaku"]["normal"] == 42
 
 
 @pytest.mark.parametrize("prefix", ["live_session", "live_session_15m_stats"])
@@ -1380,7 +1407,7 @@ def test_danmaku_senders_from_web_event_to_redis_archive_and_api(services, monke
         assert [sql.get(RoomStatsMonthly, (rid, m)).emoticon_danmaku_count for m in ("200301", "200302")] == [2, 1]
         assert [sql.get(LiveSession15mStats, (sid, b)).emoticon_danmaku_count for b in (0, 1)] == [2, 1]
         assert row.danmaku_top1_ratio is None
-        assert dm.report(row, f"session:{sid}", live=True)["danmaku_dependency"]["top1"] == 0.3333
+        assert dm.report(row, f"session:{sid}", live=True)["dependency"]["top1"] == 0.3333
         assert [sql.get(RoomStatsMonthly, (rid, m)).danmaku_user_count for m in ("200301", "200302")] == [2, 2]
         assert [sql.get(LiveSession15mStats, (sid, b)).danmaku_user_count for b in (0, 1)] == [2, 2]
 
@@ -1404,17 +1431,28 @@ def test_danmaku_senders_from_web_event_to_redis_archive_and_api(services, monke
         with TestClient(api_app.app) as client:
             monthly_api = client.get("/gift/by_month?month=200301").json()
             monthly_room = next(item for item in monthly_api if item["room_id"] == rid)
-            assert monthly_room["danmaku_user_count"] == 2
-            assert monthly_room["danmaku"]["emoticon"] == 2
-            assert monthly_room["danmaku_dependency"]["top1"] == 0.5
+            assert {key for key in monthly_room if "danmaku" in key} == {"danmaku"}
+            monthly_danmaku = monthly_room["danmaku"]
+            assert (monthly_danmaku["total"], monthly_danmaku["user_count"], monthly_danmaku["emoticon"]) == (4, 2, 2)
+            assert monthly_danmaku["dependency"] == {
+                "status": "archived", "top1": 0.5, "top5": 0.75, "top10": 0.75,
+                "top1_percent": 0.5,
+            }
             result = client.get(path + "&stats_15m=1").json()["sessions"][0]
-            assert result["danmaku_user_count"] == 3
-            assert result["emoticon_danmaku_count"] == 3
-            assert [b["emoticon_danmaku_count"] for b in result["stats_15m"]] == [2, 1]
-            assert result["danmaku_dependency"]["status"] == "archived"
-            assert result["danmaku_dependency"]["top1"] == 0.3333
+            assert {key for key in result if "danmaku" in key} == {"danmaku"}
+            session_danmaku = result["danmaku"]
+            assert (session_danmaku["total"], session_danmaku["user_count"], session_danmaku["emoticon"]) == (6, 3, 3)
+            assert session_danmaku["dependency"] == {
+                "status": "archived", "top1": 0.3333, "top5": 0.8333, "top10": 0.8333,
+                "top1_percent": 0.3333,
+            }
             assert result["avg_concurrency"] == 12.35
-            assert [b["danmaku_user_count"] for b in result["stats_15m"]] == [2, 2]
+            for bucket, total, emoticon in zip(result["stats_15m"], [4, 2], [2, 1], strict=True):
+                assert {key for key in bucket if "danmaku" in key} == {"danmaku"}
+                assert bucket["danmaku"] == {
+                    "total": total, "emoticon": emoticon, "captain": 0, "admiral": 0,
+                    "governor": 0, "normal": total, "user_count": 2,
+                }
             assert "stats_15m" not in client.get(path).json()["sessions"][0]
         reader = SnapshotReader(store, threading.Event())
         try:
@@ -1482,13 +1520,15 @@ def test_old_archive_without_sender_columns_keeps_new_rows_readable(crossmonth_s
         direct = client.get("/gift/live_sessions?room_id=111111&month=200101&stats_15m=1").json()
     assert direct == cached
     old, new = direct["sessions"]
-    assert old["danmaku_user_count"] is None and old["danmaku_dependency"]["status"] == "unavailable"
-    assert old["stats_15m"][0]["danmaku_user_count"] is None
-    assert old["emoticon_danmaku_count"] is None and old["stats_15m"][0]["emoticon_danmaku_count"] is None
+    old_bucket = old["stats_15m"][0]["danmaku"]
+    assert old["danmaku"]["user_count"] is None and old["danmaku"]["dependency"]["status"] == "unavailable"
+    assert old_bucket["user_count"] is None
+    assert old["danmaku"]["emoticon"] is None and old_bucket["emoticon"] is None
     assert (old["avg_concurrency"], old["stats_15m"][0]["avg_concurrency"]) == (7.35, 8.77)
-    assert new["danmaku_user_count"] == 4 and new["danmaku_dependency"]["top1"] == 0.5
-    assert new["stats_15m"][0]["danmaku_user_count"] == 3
-    assert (new["emoticon_danmaku_count"], new["stats_15m"][0]["emoticon_danmaku_count"]) == (2, 1)
+    new_bucket = new["stats_15m"][0]["danmaku"]
+    assert new["danmaku"]["user_count"] == 4 and new["danmaku"]["dependency"]["top1"] == 0.5
+    assert new_bucket["user_count"] == 3
+    assert (new["danmaku"]["emoticon"], new_bucket["emoticon"]) == (2, 1)
 
 
 def test_hot_restart_continues_open_session_and_partial_bucket(services, monkeypatch, request):
@@ -1651,8 +1691,8 @@ def test_danmaku_rank_eviction_preserves_counts_on_settlement(services, monkeypa
             for row, scope in zip(rows, scopes, strict=True):
                 assert (row.danmaku_count, row.danmaku_user_count, row.danmaku_status) == (5, 1, "partial")
                 report = dm.report(row, scope, live=False)
-                assert report["danmaku_user_count"] == 1
-                assert all(report["danmaku_dependency"][key] is None for key in dm.RATIOS)
+                assert report["user_count"] == 1
+                assert all(report["dependency"][key] is None for key in dm.RATIOS)
             bucket = sql.get(LiveSession15mStats, (sid, 0))
             assert (bucket.danmaku_count, bucket.danmaku_user_count) == (5, 1)
         for client in (users, ranks):

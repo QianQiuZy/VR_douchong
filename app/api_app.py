@@ -350,15 +350,6 @@ class RoomVisibilityPayload(TypedDict, total=False):
 _ROOM_PAYLOAD_BODY = Body(default={})
 
 
-class MonthlyDanmakuPayload(TypedDict):
-    total: int | None
-    emoticon: int | None
-    captain: int | None
-    admiral: int | None
-    governor: int | None
-    normal: int | None
-
-
 class RoomIdsForMonth(Protocol):
     def __call__(
         self,
@@ -485,49 +476,20 @@ def _format_optional_timestamp(value: datetime.datetime | Column[datetime.dateti
             assert_never(unreachable)
 
 
-def _monthly_danmaku_payload(rsm: Any) -> MonthlyDanmakuPayload:
-    def optional_int(name: str) -> int | None:
-        value = getattr(rsm, name, None) if rsm is not None else None
-        return int(value) if value is not None else None
-
-    return {
-        "total": optional_int("danmaku_count"),
-        "emoticon": optional_int("emoticon_danmaku_count"),
-        "captain": optional_int("captain_danmaku_count"),
-        "admiral": optional_int("admiral_danmaku_count"),
-        "governor": optional_int("governor_danmaku_count"),
-        "normal": optional_int("normal_danmaku_count"),
-    }
-
-
 def _whale_dependency_for_room(rsm: Any, room_id: int, month: str) -> WhaleDependencyPayload:
-    if is_current_month(month):
-        metrics = get_live_whale_metrics(room_id, month)
-        return whale_dependency_payload(
-            metrics,
-            "live" if metrics is not None else "unavailable",
-            "redis",
-        )
-    archived_status = getattr(rsm, "whale_status", None) if rsm is not None else None
-    cache_state = get_whale_state(room_id, month)
-    if cache_state == "dirty":
-        metrics = get_live_whale_metrics(room_id, month)
-        return whale_dependency_payload(
-            metrics,
-            "live" if metrics is not None else "unavailable",
-            "redis",
-        )
-    if archived_status in ("archived", "partial"):
-        return {
-            "status": archived_status,
-            "source": "mysql",
-            "top1": whale_ratio_value(getattr(rsm, "whale_top1_ratio", None)),
-            "top5": whale_ratio_value(getattr(rsm, "whale_top5_ratio", None)),
-            "top10": whale_ratio_value(getattr(rsm, "whale_top10_ratio", None)),
-            "top1_percent": whale_ratio_value(getattr(rsm, "whale_top1pct_ratio", None)),
-        }
+    if not is_current_month(month):
+        archived_status = getattr(rsm, "whale_status", None)
+        cache_state = get_whale_state(room_id, month)
+        if cache_state != "dirty" and archived_status in ("archived", "partial"):
+            return {
+                "status": archived_status,
+                "top1": whale_ratio_value(getattr(rsm, "whale_top1_ratio", None)),
+                "top5": whale_ratio_value(getattr(rsm, "whale_top5_ratio", None)),
+                "top10": whale_ratio_value(getattr(rsm, "whale_top10_ratio", None)),
+                "top1_percent": whale_ratio_value(getattr(rsm, "whale_top1pct_ratio", None)),
+            }
     metrics = get_live_whale_metrics(room_id, month)
-    return whale_dependency_payload(metrics, "live" if metrics is not None else "unavailable", "redis")
+    return whale_dependency_payload(metrics, "live" if metrics is not None else "unavailable")
 
 
 # ------------------ Parse / auth helpers ------------------ #
@@ -777,13 +739,7 @@ def _format_15m_stats(row: Any) -> dict[str, Any]:
         "super_chat": float(values.get("super_chat") or 0),
         "blind_box_count": int(values.get("blind_box_count") or 0),
         "blind_box_profit": _profit_display(values.get("blind_box_profit")),
-        "danmaku_count": int(values.get("danmaku_count") or 0),
-        "emoticon_danmaku_count": values.get("emoticon_danmaku_count"),
-        "captain_danmaku_count": values.get("captain_danmaku_count"),
-        "admiral_danmaku_count": values.get("admiral_danmaku_count"),
-        "governor_danmaku_count": values.get("governor_danmaku_count"),
-        "normal_danmaku_count": values.get("normal_danmaku_count"),
-        "danmaku_user_count": values.get("danmaku_user_count"),
+        "danmaku": danmaku_metrics.bucket_payload(values),
         "avg_concurrency": rounded_concurrency(values.get("avg_concurrency")),
         "max_concurrency": values.get("max_concurrency"),
         "sample_count": int(values.get("sample_count") or 0),
@@ -1001,11 +957,10 @@ def get_stats_current_month(_: None = Depends(report_admission), *, light: str |
                 "current_concurrency": current_concurrency,
             }
             if not light_response:
-                result.update(
-                    danmaku_metrics.monthly_report(rsm, room_id, m, current=is_current_month(m))
+                result["danmaku"] = danmaku_metrics.monthly_report(
+                    rsm, room_id, m, current=is_current_month(m)
                 )
                 result["whale_dependency"] = _whale_dependency_for_room(rsm, room_id, m)
-                result["danmaku"] = _monthly_danmaku_payload(rsm)
             results.append(result)
         return JSONResponse(results)
     except SQLAlchemyError as e:
@@ -1126,7 +1081,6 @@ def get_stats_by_month(request: Request, _: None = Depends(report_admission)):
                     "guard": float(gd),
                     "super_chat": float(sc),
                     "payer_count": payer_count,
-                    **danmaku_metrics.monthly_report(rsm, room_id, m, current=is_current_month(m)),
                     "steel_coin_count": steel_coin_count,
                     "blind_box_count": bb_count,
                     "blind_box_profit": bb_profit,
@@ -1140,7 +1094,7 @@ def get_stats_by_month(request: Request, _: None = Depends(report_admission)):
                     "guard_3": guard_3,
                     "fans_count": fans_count,
                     "whale_dependency": _whale_dependency_for_room(rsm, room_id, m),
-                    "danmaku": _monthly_danmaku_payload(rsm),
+                    "danmaku": danmaku_metrics.monthly_report(rsm, room_id, m, current=is_current),
                 }
             )
         return JSONResponse(results)
@@ -1209,15 +1163,9 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                         "guard": float(r.guard or 0),
                         "super_chat": float(r.super_chat or 0),
                         "payer_count": getattr(r, "payer_count", 0) or 0,
-                        **danmaku_metrics.report(r, f"session:{r.id}", live=r.end_time is None or getattr(r, "danmaku_status", None) == "pending"),
                         "blind_box_count": r.blind_box_count,
                         "blind_box_profit": _profit_display(r.blind_box_profit),
-                        "danmaku_count": r.danmaku_count or 0,
-                        "emoticon_danmaku_count": r.emoticon_danmaku_count,
-                        "captain_danmaku_count": r.captain_danmaku_count,
-                        "admiral_danmaku_count": r.admiral_danmaku_count,
-                        "governor_danmaku_count": r.governor_danmaku_count,
-                        "normal_danmaku_count": r.normal_danmaku_count,
+                        "danmaku": danmaku_metrics.session_report(r),
                         # 开播时快照（旧数据为 None -> JSON null）
                         "start_guard_1": r.start_guard_1,  # 舰长
                         "start_guard_2": r.start_guard_2,  # 提督
@@ -1270,15 +1218,9 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                             "guard": float(row[5] or 0),
                             "super_chat": float(row[6] or 0),
                             "payer_count": row[26] or 0,
-                            **danmaku_metrics.report(metrics_row, f"session:{row[0]}", live=row[2] is None or metrics_row.danmaku_status == "pending"),
                             "blind_box_count": row[7],
                             "blind_box_profit": _profit_display(row[8]),
-                            "danmaku_count": row[9] or 0,
-                            "emoticon_danmaku_count": metrics_row.emoticon_danmaku_count,
-                            "captain_danmaku_count": row[10],
-                            "admiral_danmaku_count": row[11],
-                            "governor_danmaku_count": row[12],
-                            "normal_danmaku_count": row[13],
+                            "danmaku": danmaku_metrics.session_report(metrics_row),
                             "start_guard_1": row[14],
                             "start_guard_2": row[15],
                             "start_guard_3": row[16],
@@ -1313,15 +1255,9 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                             "guard": float(r.guard or 0),
                             "super_chat": float(r.super_chat or 0),
                             "payer_count": getattr(r, "payer_count", 0) or 0,
-                            **danmaku_metrics.report(r, f"session:{r.id}", live=r.end_time is None or getattr(r, "danmaku_status", None) == "pending"),
                             "blind_box_count": r.blind_box_count,
                             "blind_box_profit": _profit_display(r.blind_box_profit),
-                            "danmaku_count": r.danmaku_count or 0,
-                            "emoticon_danmaku_count": r.emoticon_danmaku_count,
-                            "captain_danmaku_count": r.captain_danmaku_count,
-                            "admiral_danmaku_count": r.admiral_danmaku_count,
-                            "governor_danmaku_count": r.governor_danmaku_count,
-                            "normal_danmaku_count": r.normal_danmaku_count,
+                            "danmaku": danmaku_metrics.session_report(r),
                             "start_guard_1": r.start_guard_1,
                             "start_guard_2": r.start_guard_2,
                             "start_guard_3": r.start_guard_3,

@@ -144,7 +144,6 @@ class WhaleMetrics:
 
 class WhaleDependencyPayload(TypedDict):
     status: str
-    source: str
     top1: float | None
     top5: float | None
     top10: float | None
@@ -321,13 +320,11 @@ def whale_ratio_value(value: Decimal | float | None) -> float | None:
 def whale_dependency_payload(
     metrics: WhaleMetrics | None,
     status: str,
-    source: str,
 ) -> WhaleDependencyPayload:
     """Convert metrics into the stable nested API response shape."""
     if metrics is None:
         return {
             "status": status,
-            "source": source,
             "top1": None,
             "top5": None,
             "top10": None,
@@ -335,7 +332,6 @@ def whale_dependency_payload(
         }
     return {
         "status": status,
-        "source": source,
         "top1": whale_ratio_value(metrics.top1_ratio),
         "top5": whale_ratio_value(metrics.top5_ratio),
         "top10": whale_ratio_value(metrics.top10_ratio),

@@ -344,8 +344,6 @@ class TestGiftCurrentMonthRoute:
             "guard_3",
             "fans_count",
             "current_concurrency",
-            "danmaku_user_count",
-            "danmaku_dependency",
             "whale_dependency",
             "danmaku",
         }
@@ -356,7 +354,6 @@ class TestGiftCurrentMonthRoute:
         assert item["live_duration"] == "00:00:00"
         assert item["whale_dependency"] == {
             "status": "unavailable",
-            "source": "redis",
             "top1": None,
             "top5": None,
             "top10": None,
@@ -369,6 +366,14 @@ class TestGiftCurrentMonthRoute:
             "admiral": None,
             "governor": None,
             "normal": None,
+            "user_count": None,
+            "dependency": {
+                "status": "partial",
+                "top1": None,
+                "top5": None,
+                "top10": None,
+                "top1_percent": None,
+            },
         }
 
 
@@ -402,8 +407,6 @@ class TestGiftByMonthRoute:
             "guard_2",
             "guard_3",
             "fans_count",
-            "danmaku_user_count",
-            "danmaku_dependency",
             "whale_dependency",
             "danmaku",
         }
@@ -426,7 +429,6 @@ class TestGiftByMonthRoute:
         assert item["fans_count"] is None
         assert item["whale_dependency"] == {
             "status": "unavailable",
-            "source": "redis",
             "top1": None,
             "top5": None,
             "top10": None,
@@ -436,7 +438,7 @@ class TestGiftByMonthRoute:
 
 class TestGiftLiveSessionsRoute:
     @pytest.mark.parametrize("month", [None, "200101"])
-    def test_session_returns_guard_level_counts_and_optional_15m_stats(
+    def test_session_returns_nested_danmaku_and_optional_15m_stats(
         self, client, gift_module, monkeypatch, month
     ):
         from app import api_app
@@ -458,6 +460,12 @@ class TestGiftLiveSessionsRoute:
             governor_danmaku_count=3,
             normal_danmaku_count=4,
             emoticon_danmaku_count=2,
+            danmaku_user_count=3,
+            danmaku_status="archived",
+            danmaku_top1_ratio=0.33333333,
+            danmaku_top5_ratio=0.9,
+            danmaku_top10_ratio=0.9,
+            danmaku_top1pct_ratio=0.33333333,
             start_guard_1=None,
             start_guard_2=None,
             start_guard_3=None,
@@ -516,19 +524,32 @@ class TestGiftLiveSessionsRoute:
         response = client.get("/gift/live_sessions", params=params)
         assert response.status_code == 200
         session = response.json()["sessions"][0]
-        assert session["danmaku_count"] == 10
-        assert session["captain_danmaku_count"] == 1
-        assert session["admiral_danmaku_count"] == 2
-        assert session["governor_danmaku_count"] == 3
-        assert session["normal_danmaku_count"] == 4
-        assert session["emoticon_danmaku_count"] == 2
+        assert {key for key in session if "danmaku" in key} == {"danmaku"}
+        assert type(session["danmaku"]["total"]) is int
+        assert session["danmaku"] == {
+            "total": 10,
+            "emoticon": 2,
+            "captain": 1,
+            "admiral": 2,
+            "governor": 3,
+            "normal": 4,
+            "user_count": 3,
+            "dependency": {
+                "status": "archived",
+                "top1": 0.3333,
+                "top5": 0.9,
+                "top10": 0.9,
+                "top1_percent": 0.3333,
+            },
+        }
         assert "stats_15m" not in session
         assert stats_calls == []
 
-        response = client.get("/gift/live_sessions", params={**params, "stats_15m": "true"})
-        assert response.status_code == 200
-        assert response.json()["sessions"] == [{**session, "stats_15m": [{"bucket_index": 0}]}]
-        assert stats_calls == [44]
+        for option in ("1", "true"):
+            response = client.get("/gift/live_sessions", params={**params, "stats_15m": option})
+            assert response.status_code == 200
+            assert response.json()["sessions"] == [{**session, "stats_15m": [{"bucket_index": 0}]}]
+        assert stats_calls == [44, 44]
 
     def test_historical_15m_stats_query_uses_concrete_archive_table(
         self, gift_module, monkeypatch
@@ -563,18 +584,23 @@ class TestGiftLiveSessionsRoute:
 
         assert "FROM `live_session_15m_stats_202608`" in captured["sql"]
 
-    def test_15m_stats_include_danmaku_count(self, gift_module):
+    def test_15m_stats_include_nested_danmaku_counts(self, gift_module):
         from app import api_app
 
         item = api_app._format_15m_stats(
-            (1, None, None, 1.0, 2.0, 3.0, 4, 5, 6, 1, 2, 3, 4, 7.0, 8, 9, 10)
+            (1, None, None, 1.0, 2.0, 3.0, 4, 5, 6, 1, 2, 3, 4, 7.0, 8, 9, 10, 5, 2)
         )
 
-        assert item["danmaku_count"] == 6
-        assert item["captain_danmaku_count"] == 1
-        assert item["admiral_danmaku_count"] == 2
-        assert item["governor_danmaku_count"] == 3
-        assert item["normal_danmaku_count"] == 4
+        assert {key for key in item if "danmaku" in key} == {"danmaku"}
+        assert item["danmaku"] == {
+            "total": 6,
+            "emoticon": 2,
+            "captain": 1,
+            "admiral": 2,
+            "governor": 3,
+            "normal": 4,
+            "user_count": 5,
+        }
         assert item["avg_concurrency"] == 7.0
         assert item["max_concurrency"] == 8
         assert item["sample_count"] == 9
@@ -593,7 +619,6 @@ class TestGiftLiveSessionsRoute:
                 "super_chat": 0,
                 "blind_box_count": 0,
                 "blind_box_profit": 0,
-                "danmaku_count": 6,
                 "avg_concurrency": None,
                 "max_concurrency": None,
                 "sample_count": 0,
@@ -601,11 +626,15 @@ class TestGiftLiveSessionsRoute:
             }
         )
 
-        assert item["captain_danmaku_count"] is None
-        assert item["admiral_danmaku_count"] is None
-        assert item["governor_danmaku_count"] is None
-        assert item["normal_danmaku_count"] is None
-        assert item["emoticon_danmaku_count"] is None
+        assert item["danmaku"] == {
+            "total": 0,
+            "emoticon": None,
+            "captain": None,
+            "admiral": None,
+            "governor": None,
+            "normal": None,
+            "user_count": None,
+        }
 
     def test_historical_session_query_selects_null_for_missing_new_columns(
         self, client, gift_module, monkeypatch

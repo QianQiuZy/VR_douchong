@@ -20,6 +20,9 @@ from . import config
 
 logger = logging.getLogger(__name__)
 
+# Readers wait for a complete prewarm when the cached response shape changes.
+CACHE_PAYLOAD_REVISION = "2"
+
 HISTORY_MARK_SCRIPT = """
 local t = redis.call('TIME')
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
@@ -81,11 +84,11 @@ return 1
 """
 READY_SCRIPT = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-redis.call('SET', KEYS[2], ARGV[1], 'EX', 60)
+redis.call('SET', KEYS[2], ARGV[2], 'EX', 60)
 return 1
 """
 READ_SCRIPT = """
-if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
+if redis.call('GET', KEYS[1]) ~= ARGV[6] then return {} end
 local generation = redis.call('GET', KEYS[2])
 local fallback = 0
 if redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 0 then
@@ -356,7 +359,8 @@ class CacheStore:
     def ready(self) -> None:
         self.renew()
         if not self.client.eval(
-            READY_SCRIPT, 2, self.lease_key, self.key("ready"), self.owner
+            READY_SCRIPT, 2, self.lease_key, self.key("ready"), self.owner,
+            CACHE_PAYLOAD_REVISION,
         ):
             raise CacheUnavailable("ready publication lost its lease")
 
@@ -413,6 +417,7 @@ class CacheStore:
             period,
             path,
             "entry" if entry_field else "",
+            CACHE_PAYLOAD_REVISION,
         )
         if not result:
             raise CacheUnavailable("prewarm incomplete or month missing")
