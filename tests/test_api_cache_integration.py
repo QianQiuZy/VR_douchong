@@ -497,6 +497,93 @@ def test_real_crossmonth_session_stays_cached_before_and_after_late_archive(cros
     assert not cache.store.client.smembers(cache.store.key("dirty-months"))
 
 
+def test_historical_payment_attachment_refreshes_after_lost_commit_reply(crossmonth_sessions, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+
+    from sqlalchemy import event as sql_event
+    from sqlalchemy.exc import OperationalError
+
+    from app import DanmakuBucketTarget, api_cache, archive_service, payment_writer
+    from app.models import PaymentReceipt
+    from app.repositories import payments
+
+    cache, engine, factory = crossmonth_sessions
+    store = cache.store
+    monkeypatch.setattr(payments, "Session", factory)
+    monkeypatch.setattr(api_cache, "_pending_history", set())
+    room, sid, session_month, event_month = 111111, 12, "200101", "200102"
+    bucket_start = datetime.datetime(2001, 2, 1)
+    at = bucket_start + datetime.timedelta(minutes=1)
+    bucket_end = bucket_start + datetime.timedelta(minutes=15)
+    target = DanmakuBucketTarget(sid, room, session_month, 6, bucket_start, bucket_end)
+    with factory.begin() as db:
+        db.get(LiveSession, sid).end_time = bucket_end
+        db.add(LiveSession15mStats(
+            session_id=sid, bucket_index=target.bucket_index, room_id=room, month=session_month,
+            start_time=bucket_start, end_time=bucket_end,
+        ))
+
+    def cached_gifts():
+        body = store.read(session_month, LIVE_SESSIONS_WITH_STATS_CACHE_PATH, room)
+        sessions = json.loads(gzip.decompress(body))["sessions"]
+        session = next(row for row in sessions if row["title"] == "cross-month")
+        bucket = next(row for row in session["stats_15m"] if row["bucket_index"] == target.bucket_index)
+        return session["gift"], bucket["gift"]
+
+    lost_reply = False
+    payment = payments.Payment.create(room, at, 101, "gift", 1500, ("gift:late-attachment",))
+    attachment = replace(payment, target=target)
+
+    def lose_reply(_session):
+        nonlocal lost_reply
+        with factory() as db:
+            assert db.get(PaymentReceipt, payment.token).attached == 1
+        assert cached_gifts() == (9, 0)
+        assert not api_cache._pending_history
+        lost_reply = True
+        raise OperationalError("commit", {}, RuntimeError("commit reply lost"))
+
+    async def retry_amount():
+        worker = payment_writer.PaymentWriter(workers=1)
+        try:
+            return await asyncio.wait_for(worker._commit_amount(attachment), timeout=5)
+        finally:
+            await worker.close()
+
+    try:
+        assert payments.commit_payment(payment) == (True, True)
+        assert archive_service.archive_live_session(session_month, session_ids=(sid,)) == 1
+        cache.prewarm()
+        assert cached_gifts() == (9, 0)
+        duplicate = replace(attachment, token=uuid.uuid4().hex)
+        assert payments.commit_payment(duplicate) == (False, False)
+        assert not api_cache._pending_history
+
+        # Lose the reply after MySQL commits while only the amount worker runs.
+        sql_event.listen(factory, "after_commit", lose_reply, once=True)
+        assert asyncio.run(retry_amount()) == (True, True)
+        assert lost_reply
+        assert api_cache._pending_history == {session_month, event_month}
+        cache.last_history_check = float("-inf")
+        cache.cycle()
+        cache.cycle()
+        assert not store.client.smembers(store.key("dirty-months"))
+        assert cached_gifts() == (10.5, 1.5)
+
+        with factory() as db:
+            receipt = db.get(PaymentReceipt, payment.token)
+            assert (receipt.attached, receipt.metrics_pending, receipt.attachment_metrics_pending) == (1, 1, 1)
+            assert db.get(RoomStatsMonthly, (room, event_month)).gift == Decimal("1.5")
+            daily_gift = db.scalar(text(
+                "SELECT gift FROM room_live_stats_200102 WHERE room_id=:room AND date=:day"
+            ), {"room": room, "day": at.date()})
+            assert daily_gift == Decimal("1.5")
+    finally:
+        with engine.begin() as db:
+            db.execute(text("DROP TABLE IF EXISTS room_live_stats_200102"))
+
+
 @pytest.mark.parametrize("archive_parent", [False, True])
 def test_real_late_danmaku_updates_archived_bucket_without_shadowing_totals(
     crossmonth_sessions, archive_parent,

@@ -311,8 +311,8 @@ def commit_payment(event: Payment) -> tuple[bool, bool]:
                 ), {"room": event.room_id, "uid": event.uid, "price": value, "at": event.event_time,
                     "name": event.sc_log[0], "message": event.sc_log[1]})
         needs_metrics = bool(receipt.metrics_pending or (event.target is not None and receipt.attachment_metrics_pending))
-    if is_new or attaching:
-        _notify_payment_history(event, month)
+    # A retry can be the first chance to notify the cache of a committed receipt.
+    _notify_payment_history(event, month)
     return True, needs_metrics
 
 
