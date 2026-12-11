@@ -2,30 +2,46 @@
 
 import datetime
 
-from sqlalchemy import bindparam, case, text
+from sqlalchemy import bindparam, case, func, text
 from sqlalchemy.dialects.mysql import insert
 
+from ..runtime_state import SHANGHAI
 
 
-def remember(db, kind: str, revisions: dict[str, int]) -> None:
-    if not revisions:
-        return
+def _utc_end(ended_at):
+    if ended_at.tzinfo is None:
+        ended_at = ended_at.replace(tzinfo=SHANGHAI)
+    return ended_at.astimezone(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def remember(db, kind: str, revisions: dict[str, int], *, ended_at=None) -> None:
+    at = (_utc_end(ended_at) if ended_at is not None else
+          datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0))
+    _store(db, kind, [(key, revision, at) for key, revision in revisions.items()],
+           fixed_end=ended_at is not None)
+
+
+def _store(db, kind, rows, *, fixed_end):
     from ..models.recovery import MetricArchiveReceipt
 
     table = MetricArchiveReceipt.__table__
-    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
-    batch = list(revisions.items())
-    for offset in range(0, len(batch), 500):
-        values = [
-            dict(scope=scope, kind=kind, revision=revision, archived_at=now, pending=1)
-            for scope, revision in batch[offset:offset + 500]
-        ]
-        stmt = insert(table).values(values)
-        changed = table.c.revision != stmt.inserted.revision
+    for offset in range(0, len(rows), 500):
+        stmt = insert(table).values([
+            dict(scope=scope, kind=kind, revision=revision, archived_at=at, pending=1)
+            for scope, revision, at in rows[offset:offset + 500]
+        ])
+        revision = stmt.inserted.revision
+        if fixed_end and kind == "payer":
+            # Concurrent Redis projections can reach SQL in reverse cardinality order.
+            revision = func.greatest(table.c.revision, revision)
+        changed = table.c.revision != revision
+        if fixed_end:
+            changed = changed | (table.c.archived_at != stmt.inserted.archived_at)
+        # MySQL evaluates assignments left to right. Compare both old fields first.
         db.execute(stmt.on_duplicate_key_update([
-            ("archived_at", case((changed, stmt.inserted.archived_at), else_=table.c.archived_at)),
             ("pending", case((changed, 1), else_=table.c.pending)),
-            ("revision", stmt.inserted.revision),
+            ("archived_at", case((changed, stmt.inserted.archived_at), else_=table.c.archived_at)),
+            ("revision", revision),
         ]))
 
 
@@ -65,24 +81,24 @@ def remember_legacy_steel(db, table, days) -> None:
     remember(db, "payer", {f"vr:steel:{day:%Y%m%d}": int(count) for day, count in rows})
 
 
-
-def remember_sessions(db, month, session_ids, *, has_buckets) -> None:
-    scopes = {}
-    for sid, count in db.execute(text(
-        f"SELECT id,payer_count FROM live_session_{month} WHERE id IN :ids"
-    ).bindparams(bindparam("ids", expanding=True)), {"ids": session_ids}):
-        if count:
-            scopes[f"vr:payer:session:{sid}"] = count
-    if has_buckets:
+def remember_closed_sessions(db, parents, bucket_table):
+    """Parent locks serialize close, archive and late projections for the same session."""
+    ends = {}
+    payers = []
+    messages = []
+    for sid, payer_count, ended_at in parents:
+        ends[sid] = _utc_end(ended_at)
+        if payer_count:
+            payers.append((f"vr:payer:session:{sid}", payer_count, ends[sid]))
+    if ends and bucket_table:
         query = text(
-            f"SELECT session_id,bucket_index,payer_count,danmaku_count FROM live_session_15m_stats_{month} "
-            "WHERE session_id IN :ids"
+            f"SELECT session_id,bucket_index,payer_count,danmaku_count FROM `{bucket_table}` "
+            "WHERE session_id IN :ids AND (payer_count > 0 OR danmaku_count > 0)"
         ).bindparams(bindparam("ids", expanding=True))
-        bucket_messages = {}
-        for sid, index, count, messages in db.execute(query, {"ids": session_ids}):
+        for sid, index, count, total in db.execute(query, {"ids": tuple(ends)}):
             if count:
-                scopes[f"vr:payer:bucket:{sid}:{index}"] = count
-            if messages:
-                bucket_messages[f"bucket:{sid}:{index}"] = messages
-        remember(db, "bucket", bucket_messages)
-    remember(db, "payer", scopes)
+                payers.append((f"vr:payer:bucket:{sid}:{index}", count, ends[sid]))
+            if total:
+                messages.append((f"bucket:{sid}:{index}", total, ends[sid]))
+    _store(db, "payer", payers, fixed_end=True)
+    _store(db, "bucket", messages, fixed_end=True)

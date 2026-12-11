@@ -1565,6 +1565,14 @@ def test_danmaku_senders_from_web_event_to_redis_archive_and_api(services, monke
     danmaku_archive.archive_danmaku_metrics("200301")
     assert dm.snapshot(f"session:{sid}")["state"] == "archived"
     assert dm.snapshot(f"month:200301:{rid}")["state"] == "archived"
+    from app import metric_archive_retention
+    monkeypatch.setattr(metric_archive_retention, "Session", factory)
+    metric_archive_retention.refresh_retention()
+    assert not dm.users.exists(f"{dm.PREFIX}:users:bucket:{sid}:0", f"{dm.PREFIX}:users:session:{sid}")
+    assert not dm.ranks.exists(f"{dm.PREFIX}:summary:session:{sid}", f"{dm.PREFIX}:rank:session:{sid}")
+    monthly_ttl = dm.ranks.ttl(f"{dm.PREFIX}:rank:month:200301:{rid}")
+    assert 3 * 86400 - 60 < monthly_ttl <= 3 * 86400
+    assert dm.users.ttl(f"{dm.PREFIX}:users:month:200302:{rid}") == -1
     with factory() as sql:
         month = sql.get(RoomStatsMonthly, (rid, "200301"))
         assert month.danmaku_status == "archived" and float(month.danmaku_top1_ratio) == 0.5
@@ -1718,6 +1726,7 @@ def test_hot_restart_continues_open_session_and_partial_bucket(services, monkeyp
     keys.extend(f"vr:payer:{period}:{date}:{room}" for period, date in
                 [("day", "20030131"), ("day", "20030201"), ("month", "200301"), ("month", "200302")])
     request.addfinalizer(lambda: client.delete(*keys))
+    request.addfinalizer(lambda: client.hdel(redis_metrics._RECEIPTS, *keys))
     runtime_state.CURRENT_SESSIONS[room] = sid
     monitoring_jobs.init_concurrency_cache(room, sid, start)
 
@@ -1772,7 +1781,17 @@ def test_hot_restart_continues_open_session_and_partial_bucket(services, monkeyp
     metrics_runtime.flush_session(sid, when(33))
     LiveSession.close_session_by_id(sid, when(33))
     assert client.scard(f"vr:payer:session:{sid}") == 3
-    assert client.ttl(f"vr:payer:session:{sid}") == -1  # Physical session archive follows the close.
+    from app import metric_archive_retention
+    from app.models.recovery import MetricArchiveReceipt
+    with factory() as sql:
+        for key in (f"vr:payer:session:{sid}", f"vr:payer:bucket:{sid}:1"):
+            receipt = sql.get(MetricArchiveReceipt, key)
+            end_utc = when(33).replace(tzinfo=runtime_state.SHANGHAI).astimezone(datetime.timezone.utc)
+            assert (receipt.archived_at, receipt.pending) == (end_utc.replace(tzinfo=None), 1)
+    monkeypatch.setattr(metric_archive_retention, "Session", factory)
+    metric_archive_retention.refresh_retention()
+    # The historical fixture ended more than 72 hours ago, even though it is still in the hot table.
+    assert not client.exists(f"vr:payer:session:{sid}")
     with factory() as sql:
         parent = sql.get(LiveSession, sid)
         assert (parent.payer_count, parent.start_time, parent.end_time) == (3, start, when(33))
@@ -2811,8 +2830,9 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
 
     target = DanmakuBucketTarget(sid, room, "200601", 0, first, first + datetime.timedelta(minutes=15))
     with factory.begin() as db:
-        db.add(LiveSession(id=sid, room_id=room, start_time=first, month="200601",
-                           end_time=target.end_time + datetime.timedelta(minutes=3)))
+        # Historical events route to month tables. Close recently to allow late writes inside the TTL.
+        ended_at = datetime.datetime.now(runtime_state.SHANGHAI).replace(tzinfo=None, microsecond=0) - datetime.timedelta(days=1)
+        db.add(LiveSession(id=sid, room_id=room, start_time=first, month="200601", end_time=ended_at))
     try:
         payments.persist_payment(payments.Payment.create(room, after, 1, "gift", 1500, ("xm:initial",), target=target))
         assert archive_service.archive_live_session("200601", session_ids=(sid,)) == 1
@@ -2836,9 +2856,11 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
             assert db.get(MetricArchiveReceipt, bucket_key).pending == 1
         assert redis_metrics.expire_archived is expire
         metric_archive_retention.refresh_retention()
-        for key in (daily, month_key, session_key, bucket_key):
-            assert redis_metrics._client.ttl(key) <= ARCHIVED_DETAIL_SECONDS
-            assert redis_metrics._client.ttl(key) > ARCHIVED_DETAIL_SECONDS - 60
+        for key in (daily, month_key):
+            assert ARCHIVED_DETAIL_SECONDS - 60 < redis_metrics._client.ttl(key) <= ARCHIVED_DETAIL_SECONDS
+        deadline = int(ended_at.replace(tzinfo=runtime_state.SHANGHAI).timestamp()) + 3 * 86400
+        for key in (session_key, bucket_key):
+            assert redis_metrics._client.expiretime(key) == deadline
         before = redis_metrics._client.expiretime(daily)
         metric_archive_retention.refresh_retention()
         assert redis_metrics._client.expiretime(daily) == before
@@ -2868,7 +2890,8 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
             ), {"sid": sid}).one() == (Decimal("0.2"), 1)
         assert redis_metrics._client.ttl(new_bucket_key) == -1
         metric_archive_retention.refresh_retention()
-        assert ARCHIVED_DETAIL_SECONDS - 60 < redis_metrics._client.ttl(new_bucket_key) <= ARCHIVED_DETAIL_SECONDS
+        assert redis_metrics._client.expiretime(new_bucket_key) == deadline
+        assert redis_metrics._client.expiretime(bucket_key) == deadline
         assert whale_archive.archive_whale_month("200602") == 1
         before = whale_metrics._client.ttl(whale_metrics._keys(room, "200602")[2])
         assert ARCHIVED_DETAIL_SECONDS - 60 < before <= ARCHIVED_DETAIL_SECONDS
@@ -2942,3 +2965,109 @@ def test_integrated_session_checkpoint_restart_and_api_snapshots(services, monke
     with factory() as sql:
         closed = sql.get(LiveSession, sid)
         assert (closed.avg_concurrency, closed.max_concurrency, closed.end_time) == (112.5, 200, at(927))
+
+
+def test_retention_upgrades_old_deadlines_and_seals_late_hot_bucket(services, monkeypatch, request):
+    from collections import Counter
+
+    from app import DanmakuBucketTarget, DanmakuCounts, SenderBatch, danmaku_metrics as dm
+    from app import metric_archive_retention, redis_metrics
+    from app.models.recovery import MetricArchiveReceipt
+    from app.repositories import session_15m
+
+    store, _, factory, _ = services
+    port = int(os.environ["VR_CACHE_TEST_REDIS_PORT"])
+    for module, field, db in ((dm, "users", 3), (dm, "ranks", 4), (redis_metrics, "_client", 0)):
+        monkeypatch.setattr(module, field, redis.Redis(host="127.0.0.1", port=port, db=db, decode_responses=True))
+    monkeypatch.setattr(dm, "PREFIX", store.key("danmaku"))
+    monkeypatch.setattr(session_15m, "Session", factory)
+    monkeypatch.setattr(metric_archive_retention, "Session", factory)
+    now = datetime.datetime.now(runtime_state.SHANGHAI).replace(microsecond=0)
+    end = (now - datetime.timedelta(hours=12)).replace(tzinfo=None)
+    month = end.strftime("%Y%m")
+    sid, rid = 987654321, 387654321
+    scope = f"session:{sid}"
+    old_at = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    bucket_start = end - datetime.timedelta(hours=1)
+    monkeypatch.setattr(dm, "_started", bucket_start)
+    detail = dm.Scope(scope, bucket_start)
+    assert dm.record(detail, SenderBatch(Counter({1: 1}), "first")).total == 1
+    old_deadline = int(now.timestamp()) + 30 * 86400
+    user = f"{dm.PREFIX}:users:{scope}"
+    summary = f"{dm.PREFIX}:summary:{scope}"
+    for client, key, state in ((dm.users, user, user + ":state"), (dm.ranks, f"{dm.PREFIX}:rank:{scope}", summary)):
+        client.hset(dm._retention_key(), state, "first")
+        client.expireat(key, old_deadline)
+        client.expireat(state, old_deadline)
+
+    month_key = f"vr:payer:month:200501:{rid}"
+    session_key = f"vr:payer:session:{sid}"
+    payer = redis_metrics._client
+    for key in (month_key, session_key):
+        payer.sadd(key, 1)
+    payer.hset(redis_metrics._RECEIPTS, month_key, old_deadline)
+    payer.expireat(month_key, old_deadline)
+    request.addfinalizer(lambda: payer.delete(month_key, session_key))
+    request.addfinalizer(lambda: payer.hdel(redis_metrics._RECEIPTS, month_key, session_key))
+    with factory.begin() as db:
+        db.add(LiveSession(id=sid, room_id=rid, start_time=bucket_start, end_time=end, month=month,
+                           payer_count=1, danmaku_count=1, danmaku_status="archived"))
+        for key, kind in ((month_key, "payer"), (scope, "ranked")):
+            db.add(MetricArchiveReceipt(scope=key, kind=kind, revision=1, archived_at=old_at, pending=0))
+
+    deadline = int(end.replace(tzinfo=runtime_state.SHANGHAI).timestamp()) + 3 * 86400
+    metric_archive_retention.refresh_retention()
+    assert payer.expiretime(month_key) == int(now.timestamp()) + 3 * 86400
+    assert payer.expiretime(session_key) == dm.users.expiretime(user) == dm.ranks.expiretime(summary) == deadline
+
+    target = DanmakuBucketTarget(sid, rid, month, 1, bucket_start, bucket_start + datetime.timedelta(minutes=15))
+    bucket = dm.Scope(f"bucket:{sid}:1", bucket_start, ranked=False)
+    audience = dm.record(bucket, SenderBatch(Counter({2: 1}), "late"))
+    assert LiveSession15mStats.add_danmaku_counts(target, DanmakuCounts(total=1, normal=1, audience=audience))
+    metric_archive_retention.refresh_retention()
+    assert dm.users.expiretime(f"{dm.PREFIX}:users:{bucket.key}") == deadline
+    with factory() as db:
+        assert db.get(MetricArchiveReceipt, bucket.key).pending == 0
+
+
+@pytest.mark.parametrize(("prior_revision", "age_days"), [(0, 1), (1, 1), (1, 4)])
+def test_daily_retention_uses_original_archive_time(services, monkeypatch, request, prior_revision, age_days):
+    from app import metric_archive_retention, redis_metrics
+    from app.models.recovery import MetricArchiveReceipt
+
+    _, _, factory, _ = services
+    client = redis.Redis(host="127.0.0.1", port=int(os.environ["VR_CACHE_TEST_REDIS_PORT"]), db=0)
+    monkeypatch.setattr(redis_metrics, "_client", client)
+    monkeypatch.setattr(metric_archive_retention, "Session", factory)
+    archived = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(days=age_days)
+    stamp = int(archived.timestamp())
+    old_deadline = stamp + 30 * 86400
+    global_steel = "vr:steel:20050401"
+    scopes = ("vr:payer:day:20050401:98765", "vr:steel:20050401:98765", global_steel)
+    events = global_steel + ":events"
+    collecting = "vr:payer:day:20050402:98765"
+    request.addfinalizer(lambda: client.delete(*scopes, events, collecting))
+    request.addfinalizer(lambda: client.hdel(redis_metrics._RECEIPTS, *scopes))
+    client.sadd(collecting, 1)
+    client.hset(events, "first", 1)
+    client.expireat(events, old_deadline)
+    with factory.begin() as db:
+        if prior_revision:
+            db.add(MetricArchiveReceipt(scope="policy:session-month-72h", kind="policy", revision=1,
+                                        archived_at=archived.replace(tzinfo=None), pending=0))
+        for key in scopes:
+            client.sadd(key, 1)
+            client.hset(redis_metrics._RECEIPTS, key, old_deadline)
+            client.expireat(key, old_deadline)
+            db.add(MetricArchiveReceipt(scope=key, kind="payer", revision=1,
+                                        archived_at=archived.replace(tzinfo=None), pending=0))
+
+    for _ in range(2):
+        metric_archive_retention.refresh_retention()
+        expected = stamp + 3 * 86400 if age_days < 3 else -2
+        assert all(client.expiretime(key) == expected for key in (*scopes, events))
+        assert client.ttl(collecting) == -1
+    with factory() as db:
+        for key in scopes:
+            receipt = db.get(MetricArchiveReceipt, key)
+            assert (receipt.archived_at, receipt.pending) == (archived.replace(tzinfo=None), 0)

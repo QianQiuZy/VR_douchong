@@ -152,7 +152,7 @@ def add_danmaku_by_id(model, session_id: int, counts: DanmakuCounts) -> bool:
                     settlement = danmaku_metrics.settle(row, f"session:{session_id}", row.start_time)
         changed_month = getattr(row, "month", None)
         if settlement and settlement.batch:
-            remember(session, "ranked", {f"session:{session_id}": row.danmaku_count})
+            remember(session, "ranked", {f"session:{session_id}": row.danmaku_count}, ended_at=row.end_time)
         session.commit()
         if settlement:
             settlement.committed()

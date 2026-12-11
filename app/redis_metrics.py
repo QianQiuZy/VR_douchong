@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import redis
 
 from .config import REDIS_URL
-from .redis_retention import RETAIN_SCRIPT
+from .redis_retention import ARCHIVED_DETAIL_SECONDS, RETAIN_SCRIPT
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,8 @@ end
 if redis.call('EXISTS', key) == 0 and redis.call('HEXISTS', KEYS[2], key) == 1 then
     return {0, false}
 end
-local added = redis.call('SADD', key, unpack(ARGV, 7))
+local inserted = redis.call('SADD', key, unpack(ARGV, 7))
+local added = inserted
 if key == ARGV[4] and ARGV[5] ~= '' then
     local saved = redis.call('HGET', key .. ':events', ARGV[5])
     if saved then
@@ -69,8 +70,18 @@ if key == ARGV[4] and ARGV[5] ~= '' then
     end
 end
 if key == ARGV[4] then
-    local ttl = redis.call('PTTL', key)
-    if ttl >= 0 then redis.call('PEXPIRE', key .. ':events', ttl) end
+    local deadline = redis.call('HGET', KEYS[2], key)
+    if deadline and inserted > 0 then
+        redis.call('PERSIST', key)
+        redis.call('PERSIST', key .. ':events')
+    else
+        local ttl = redis.call('PTTL', key)
+        if ttl >= 0 and deadline then
+            redis.call('EXPIREAT', key .. ':events', deadline)
+        elseif ttl >= 0 then
+            redis.call('PEXPIRE', key .. ':events', ttl)
+        end
+    end
 elseif added > 0 or redis.call('HEXISTS', KEYS[2], key) == 0 then
     redis.call('PERSIST', key)
 end
@@ -148,11 +159,11 @@ def register_payer(
 
 def expire_archived(scopes: dict[str, tuple[int, int]]) -> set[str]:
     """Only a new committed archive for a changed set sets a new deadline."""
-    from .redis_retention import ARCHIVED_DETAIL_SECONDS
 
     with _client.pipeline(transaction=False) as pipe:
         for key, (count, archived_at) in scopes.items():
-            pipe.eval(RETAIN_SCRIPT, 2, key, _RECEIPTS, archived_at + ARCHIVED_DETAIL_SECONDS, count)
+            deadline = archived_at + ARCHIVED_DETAIL_SECONDS
+            pipe.eval(RETAIN_SCRIPT, 2, key, _RECEIPTS, deadline, count)
         return {key for key, applied in zip(scopes, pipe.execute(), strict=True) if applied}
 
 

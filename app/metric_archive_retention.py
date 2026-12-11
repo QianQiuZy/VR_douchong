@@ -9,6 +9,7 @@ from sqlalchemy import select, tuple_, update
 from . import danmaku_metrics, redis_metrics
 from .database import Session
 from .models.recovery import MetricArchiveReceipt
+from .repositories.retention_upgrade import reconcile_previous_policy
 
 logger = logging.getLogger(__name__)
 _BATCH = 500
@@ -16,6 +17,7 @@ _BATCH = 500
 
 def refresh_retention() -> None:
     """Retry independently of the business archive, using its original timestamp."""
+    reconcile_previous_policy(Session)
     receipt = MetricArchiveReceipt
     after = ""
     while True:

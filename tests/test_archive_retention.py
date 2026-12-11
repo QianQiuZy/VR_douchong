@@ -47,9 +47,11 @@ def test_payment_pipeline_lost_reply_keeps_membership_and_retention():
         assert scope.size == 1 and not scope.added
     paid = f"vr:payer:day:{today:%Y%m%d}:701"
     archived_at = int(time.time())
-    assert redis_metrics.expire_archived({paid: (1, archived_at)}) == {paid}
+    steel = f"vr:steel:{today:%Y%m%d}:701"
+    assert client.ttl(paid) == client.ttl(steel) == -1
+    assert redis_metrics.expire_archived({paid: (1, archived_at), steel: (1, archived_at)}) == {paid, steel}
     expires = client.expiretime(paid)
-    assert expires == archived_at + ARCHIVED_DETAIL_SECONDS
+    assert expires == client.expiretime(steel) == archived_at + 3 * 86400
     register(1)
     redis_metrics.expire_archived({paid: (1, archived_at + 86400)})
     assert client.expiretime(paid) == expires
@@ -78,6 +80,28 @@ def test_legacy_steel_switches_at_shanghai_midnight():
         assert result.steel_coin.added and not result.steel_coin.legacy and result.steel_coin.size == 1
 
 
+def test_legacy_steel_retention_follows_rearchive_but_not_token_replay():
+    client = redis_metrics._client
+    today = datetime.datetime.now(runtime_state.SHANGHAI).date()
+    key = f"vr:steel:{today:%Y%m%d}"
+    events = key + ":events"
+    client.sadd(key, 5)
+
+    def register(uid, token):
+        return redis_metrics.register_payer(11, None, None, uid, today, today.strftime("%Y%m"),
+                                           True, strict=True, payment_token=token).steel_coin
+
+    assert register(6, "first").added
+    stamp = int(time.time()) - 86400
+    redis_metrics.expire_archived({key: (2, stamp)})
+    assert client.expiretime(key) == client.expiretime(events) == stamp + 3 * 86400
+    assert register(7, "late").added
+    assert client.ttl(key) == client.ttl(events) == -1
+    redis_metrics.expire_archived({key: (3, stamp + 86400)})
+    assert register(7, "late").added  # The stored result is replayed without a new member.
+    assert client.expiretime(key) == client.expiretime(events) == stamp + 4 * 86400
+
+
 def test_whale_zset_upgrade_archive_retry_and_post_expiration():
     client = whale_metrics._client
     month, room = "202610", 801
@@ -103,7 +127,8 @@ def test_whale_zset_upgrade_archive_retry_and_post_expiration():
     assert (result.total_revenue, result.unattributed_revenue) == (total + 101, 100)
     client.delete(dedupe, uid, totals, state, rank)
     assert not whale_metrics.record_whale_revenue(room, month, 1, 1, "extremely-late", "gift")
-    assert not client.exists(totals)
+    assert not whale_metrics.begin_whale_archive(room, month)
+    assert not client.exists(totals, state)
 
 
 @pytest.mark.parametrize("ranked", [False, True])
@@ -440,3 +465,30 @@ def test_room_input_accepts_unsigned_bigint_in_api_and_config(monkeypatch, tmp_p
     room_config.load_rooms_config()
     assert room_config.get_room_ids() == [large]
     assert room_config.get_room_anchor_name(large) == "large"
+
+
+def test_whale_upgrade_shortens_old_archive_once():
+    client = whale_metrics._client
+    room, month = 8899, "202503"
+    keys = whale_metrics._keys(room, month)
+    assert whale_metrics.record_whale_revenue(room, month, 1, 1000, "sale", "gift")
+    stamp = int(time.time()) - 86400
+    old_deadline = stamp + 30 * 86400
+    client.hset(keys[3], "status", "archived")
+    client.hset(keys[5], keys[2], old_deadline)
+    for key in keys[:5]:
+        client.expireat(key, old_deadline)
+    for _ in range(2):
+        assert not whale_metrics.begin_whale_archive(room, month)
+        assert all(client.expiretime(key) == stamp + 3 * 86400 for key in keys[:5])
+
+
+def test_bucket_raw_counters_can_receive_their_first_sender_batch_after_close():
+    metrics = danmaku_metrics
+    scope = metrics.Scope("bucket:556:0", metrics.tracking_start(), ranked=False)
+    ended = int(time.time()) - 86400
+    assert not metrics.expire_archived(scope.key, 1, ended, ranked=False)
+    audience = metrics.record(scope, SenderBatch(Counter({10: 1}), "replayed"))
+    assert audience.total == 1
+    assert metrics.expire_archived(scope.key, 1, ended, ranked=False)
+    assert metrics.users.expiretime(f"{metrics.PREFIX}:users:{scope.key}") == ended + 3 * 86400

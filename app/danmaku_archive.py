@@ -87,6 +87,7 @@ def _settle(model, key, scope, start=None) -> None:
             return
         month = row.month
         if result.batch:
-            remember(session, "ranked", {scope: row.danmaku_count})
+            remember(session, "ranked", {scope: row.danmaku_count},
+                     ended_at=row.end_time if model is LiveSession else None)
     result.committed()
     notify_history_change(month)

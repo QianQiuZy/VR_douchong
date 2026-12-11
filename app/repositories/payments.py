@@ -112,11 +112,12 @@ def _add_daily(db, event, day_table, value, payer_count, steel_count):
 def _attach(db, event, amounts, session_size, bucket_size):
     target = event.target
     key = {"sid": target.session_id, "month": target.month}
-    parent = db.execute(text(
-        "SELECT id FROM live_session WHERE id=:sid AND month=:month FOR UPDATE"
-    ), key).scalar()
+    parent = db.execute(select(LiveSession.end_time).where(
+        LiveSession.id == target.session_id, LiveSession.month == target.month
+    ).with_for_update()).first()
     archive = None
     if parent is not None:
+        ended_at = parent.end_time
         add_payment_values(db, LiveSession, target.session_id, amounts, session_size)
     else:
         archive = live_session_table_name(target.month)
@@ -132,8 +133,10 @@ def _attach(db, event, amounts, session_size, bucket_size):
         if not result.rowcount:
             raise SQLAlchemyError("Missing archived parent for payment")
 
-    if archive and session_size:
-        remember(db, "payer", {f"vr:payer:session:{target.session_id}": session_size})
+        ended_at = db.scalar(text(f"SELECT end_time FROM `{archive}` WHERE id=:sid"), key)
+
+    if ended_at and session_size:
+        remember(db, "payer", {f"vr:payer:session:{target.session_id}": session_size}, ended_at=ended_at)
 
     bucket_keys = dict(session_id=target.session_id, bucket_index=target.bucket_index)
     archived = _find_archived_bucket(db, target.month, target.session_id, target.bucket_index)
@@ -182,8 +185,9 @@ def _attach(db, event, amounts, session_size, bucket_size):
             *((name, getattr(bucket, name) + amount) for name, amount in amounts.items()),
             ("payer_count", func.greatest(bucket.payer_count, payer_count)),
         ]))
-    if archive and bucket_size:
-        remember(db, "payer", {f"vr:payer:bucket:{target.session_id}:{target.bucket_index}": bucket_size})
+    if ended_at and bucket_size:
+        remember(db, "payer", {f"vr:payer:bucket:{target.session_id}:{target.bucket_index}": bucket_size},
+                 ended_at=ended_at)
 
 
 def _daily_table(month):

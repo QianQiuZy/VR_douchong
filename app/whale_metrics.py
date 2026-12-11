@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import redis
 
 from .config import REDIS_URL
-from .redis_retention import ARCHIVED_DETAIL_SECONDS
+from .redis_retention import ARCHIVED_DETAIL_SECONDS, LEGACY_DETAIL_SECONDS
 
 RevenueType = Literal["gift", "guard", "super_chat"]
 _CATEGORY_FIELDS: Final[dict[RevenueType, str]] = {
@@ -32,7 +32,7 @@ _FINALIZE_SCRIPT: Final = """
 if redis.call('HGET', KEYS[4], 'status') ~= 'archiving' then
     return 0
 end
-redis.call('HSET', KEYS[4], 'status', 'archived')
+redis.call('HSET', KEYS[4], 'status', 'archived', 'retention_seconds', ARGV[2])
 redis.call('HSET', KEYS[6], KEYS[3], ARGV[1])
 for i = 1, 5 do redis.call('EXPIREAT', KEYS[i], ARGV[1]) end
 return 1
@@ -101,10 +101,22 @@ return {total, unattributed, n, rank}
 """
 
 _BEGIN_SCRIPT: Final = """
-local status = redis.call('HGET', KEYS[1], 'status')
-if status == 'archived' and redis.call('HEXISTS', KEYS[2], KEYS[3]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], 'status', 'archiving')
-redis.call('PERSIST', KEYS[1])
+local status = redis.call('HGET', KEYS[4], 'status')
+local deadline = redis.call('HGET', KEYS[6], KEYS[3])
+if deadline and redis.call('EXISTS', KEYS[3]) == 0 then return 0 end
+if status == 'archived' and deadline then
+    local previous = tonumber(redis.call('HGET', KEYS[4], 'retention_seconds') or ARGV[2])
+    local retention = tonumber(ARGV[1])
+    if previous > retention then
+        deadline = tonumber(deadline) - previous + retention
+        redis.call('HSET', KEYS[6], KEYS[3], deadline)
+        redis.call('HSET', KEYS[4], 'retention_seconds', retention)
+        for i = 1, 5 do redis.call('EXPIREAT', KEYS[i], deadline) end
+    end
+    return 0
+end
+redis.call('HSET', KEYS[4], 'status', 'archiving')
+redis.call('PERSIST', KEYS[4])
 return 1
 """
 
@@ -292,8 +304,9 @@ def get_whale_state(room_id: int, month: str) -> str | None:
 def begin_whale_archive(room_id: int, month: str) -> bool:
     """Mark changed or unarchived detail as being snapshotted."""
     try:
-        _, _, totals, state, _, receipts = _keys(room_id, month)
-        return bool(_client.eval(_BEGIN_SCRIPT, 3, state, receipts, totals))
+        keys = _keys(room_id, month)
+        return bool(_client.eval(_BEGIN_SCRIPT, len(keys), *keys, ARCHIVED_DETAIL_SECONDS,
+                                 LEGACY_DETAIL_SECONDS))
     except redis.RedisError as exc:
         logger.error("[WhaleRedis] 标记归档中失败 room_id=%s month=%s: %s", room_id, month, exc)
         return False
@@ -305,9 +318,9 @@ def finish_whale_archive(room_id: int, month: str, archived_at: int | None = Non
 
     try:
         keys = _keys(room_id, month)
+        stamp = archived_at if archived_at is not None else int(time.time())
         return bool(_client.eval(_FINALIZE_SCRIPT, len(keys), *keys,
-                                 (archived_at if archived_at is not None else int(time.time()))
-                                 + ARCHIVED_DETAIL_SECONDS))
+                                 stamp + ARCHIVED_DETAIL_SECONDS, ARCHIVED_DETAIL_SECONDS))
     except redis.RedisError as exc:
         logger.error("[WhaleRedis] 标记归档完成失败 room_id=%s month=%s: %s", room_id, month, exc)
         return False

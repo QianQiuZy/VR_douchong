@@ -216,13 +216,18 @@ def _retention_key() -> str:
 _SEAL = """
 local count = redis.call('HGET', KEYS[2], 'total')
 if not count then
+    -- SQL raw counters can commit while Redis is offline. Allow the first
+    -- sender batch to replay inside the retention window.
+    if ARGV[3] == 'bucket' and redis.call('HEXISTS', KEYS[3], KEYS[2]) == 0
+        and tonumber(redis.call('TIME')[1]) < tonumber(ARGV[2]) then return 0 end
     redis.call('HSETNX', KEYS[3], KEYS[2], '')
     return 1
 end
 if count ~= ARGV[1] then return 0 end
 local batch = redis.call('HGET', KEYS[2], 'batch')
 local previous = redis.call('HGET', KEYS[3], KEYS[2])
-if previous ~= batch then
+local ttl = redis.call('TTL', KEYS[2])
+if previous ~= batch or ttl == -1 or (ttl >= 0 and tonumber(redis.call('TIME')[1]) + ttl > tonumber(ARGV[2])) then
     redis.call('HSET', KEYS[3], KEYS[2], batch)
     redis.call('EXPIREAT', KEYS[1], ARGV[2])
     redis.call('EXPIREAT', KEYS[2], ARGV[2])
@@ -241,7 +246,8 @@ def _expired(client, key: str) -> bool:
 def expire_archived(scope: str, total: int, archived_at: int, *, ranked: bool) -> bool:
     expiry = archived_at + ARCHIVED_DETAIL_SECONDS
     key = f"{PREFIX}:users:{scope}"
-    users_done = users.eval(_SEAL, 3, key, f"{key}:state", _retention_key(), total, expiry)
+    users_done = users.eval(_SEAL, 3, key, f"{key}:state", _retention_key(), total, expiry,
+                            "ranked" if ranked else "bucket")
     if not ranked:
         return bool(users_done)
     ranks_done = ranks.eval(_SEAL, 3, f"{PREFIX}:rank:{scope}", f"{PREFIX}:summary:{scope}",

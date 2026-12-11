@@ -10,7 +10,7 @@ from .. import config, danmaku_metrics, rounded_concurrency, runtime_state
 from ..data_types import money
 from ..database import Session
 from .history import notify_history_change
-from .metric_archive import remember
+from .metric_archive import remember, remember_closed_sessions
 from .tables import month_str
 
 logger = logging.getLogger(__name__)
@@ -233,8 +233,9 @@ def close_session_by_id(model, session_id: int | None, end_dt: datetime.datetime
             if row.room_id not in runtime_state.DANMAKU_RECOVERY_ROOMS and (not pending or session_id not in pending.sessions):
                 settlement = danmaku_metrics.settle(row, f"session:{session_id}", row.start_time)
             changed_month = getattr(row, "month", None)
+            remember_closed_sessions(session, [(row.id, row.payer_count, end_dt)], "live_session_15m_stats")
             if settlement and settlement.batch:
-                remember(session, "ranked", {f"session:{session_id}": row.danmaku_count})
+                remember(session, "ranked", {f"session:{session_id}": row.danmaku_count}, ended_at=end_dt)
             session.commit()
             if settlement:
                 settlement.committed()

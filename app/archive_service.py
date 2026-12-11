@@ -22,7 +22,7 @@ from .danmaku_metrics import COLUMNS
 from .database import Session, engine, ensure_nullable_daily_attention
 from .repositories.history import notify_history_change
 from .repositories.live_stats import move_daily_stats
-from .repositories.metric_archive import remember_month_payers, remember_sessions
+from .repositories.metric_archive import remember_closed_sessions, remember_month_payers
 from .repositories.super_chat import SC_COLUMNS, SC_SAME_ROW
 from .repositories.tables import (
     ensure_attention_archive_table,
@@ -253,10 +253,10 @@ def archive_live_session(
                     if name not in columns:
                         predicate += f" AND `{name}` IS NULL"
                         child_predicate += f" AND parent.`{name}` IS NULL"
-                parent_ids = conn.execute(
-                    text(f"SELECT id FROM `live_session` WHERE {predicate} FOR UPDATE"), params,
-                ).scalars().all()
-                if not parent_ids:
+                parents = conn.execute(
+                    text(f"SELECT id,payer_count,end_time FROM `live_session` WHERE {predicate} FOR UPDATE"), params,
+                ).all()
+                if not parents:
                     continue
                 if has_child_table:
                     child_count = conn.execute(
@@ -274,7 +274,7 @@ def archive_live_session(
                             child_count,
                         )
                         continue
-                count = len(parent_ids)
+                count = len(parents)
                 quoted_columns = ", ".join(f"`{name}`" for name in columns)
                 update_columns = ", ".join(
                     f"`{name}` = incoming.`{name}`" for name in columns if name != "id"
@@ -297,9 +297,9 @@ def archive_live_session(
                     params,
                 )
                 if "payer_count" in columns:
-                    remember_sessions(conn, month_code, parent_ids, has_buckets=(
-                        has_child_table and inspect(conn).has_table(f"live_session_15m_stats_{month_code}")
-                    ))
+                    bucket_table = f"live_session_15m_stats_{month_code}"
+                    has_buckets = has_child_table and inspect(conn).has_table(bucket_table)
+                    remember_closed_sessions(conn, parents, bucket_table if has_buckets else None)
                 moved_total += int(count or 0)
             notify_history_change(month_code)
             logger.info(f"[LiveSession] 已归档 {month_code}，记录数 ~{count}")

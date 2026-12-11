@@ -97,6 +97,12 @@ def save_opening_payments(session_id, room_id, token, groups, session_size, buck
                 setattr(row, field, (getattr(row, field) or 0) + delta)
                 setattr(parent, field, getattr(parent, field) + delta)
 
+        if parent.end_time:
+            payers = {f"vr:payer:bucket:{session_id}:{idx}": size for idx, size in bucket_sizes.items() if size}
+            if session_size:
+                payers[f"vr:payer:session:{session_id}"] = session_size
+            remember(session, "payer", payers, ended_at=parent.end_time)
+
 
 def upsert_stats(
     model,
@@ -221,10 +227,7 @@ def _find_archived_bucket(
     return archive, {column["name"] for column in inspector.get_columns(archive)}
 
 
-def _add_to_archived_bucket(session, target: DanmakuBucketTarget, counts: DanmakuCounts) -> bool:
-    archived = _find_archived_bucket(session, target.month, target.session_id, target.bucket_index)
-    if archived is None:
-        return False
+def _add_to_archived_bucket(session, archived, target: DanmakuBucketTarget, counts: DanmakuCounts) -> None:
     archive, available = archived
     # Legacy archives deliberately lack some subscriber breakdowns. Preserve
     # their missing-column semantics while still updating the known totals.
@@ -246,13 +249,22 @@ def _add_to_archived_bucket(session, target: DanmakuBucketTarget, counts: Danmak
         f"UPDATE `{archive}` SET {assignments} WHERE session_id = :session_id "
         "AND bucket_index = :bucket_index"
     ), {**deltas, "session_id": target.session_id, "bucket_index": target.bucket_index})
-    if counts.audience is not None:
-        covered = session.execute(text(
-            f"SELECT danmaku_count FROM `{archive}` WHERE session_id=:sid AND bucket_index=:index"
-        ), {"sid": target.session_id, "index": target.bucket_index}).scalar()
-        if covered and covered == counts.audience.total:
-            remember(session, "bucket", {f"bucket:{target.session_id}:{target.bucket_index}": covered})
-    return True
+
+
+def _lock_parent_end(session, target):
+    from ..models import LiveSession
+
+    row = session.execute(select(LiveSession.end_time).where(
+        LiveSession.id == target.session_id
+    ).with_for_update()).first()
+    if row is not None:
+        return row.end_time
+    if normalize_month_code(target.month) == target.month and target.month < month_str():
+        table = f"live_session_{target.month}"
+        if inspect(session.connection()).has_table(table):
+            return session.scalar(text(f"SELECT end_time FROM `{table}` WHERE id=:sid FOR UPDATE"),
+                                  {"sid": target.session_id})
+    return None
 
 
 def add_danmaku_counts(
@@ -264,30 +276,39 @@ def add_danmaku_counts(
     try:
         if not claim_replay(session, counts):
             return True
-        if _add_to_archived_bucket(session, target, counts):
-            session.commit()
-            notify_history_change(target.month)
-            return True
-        values, updates = upsert_fields(model, counts)
-        stmt = insert(model).values(
-            **values,
-            session_id=target.session_id,
-            room_id=target.room_id,
-            month=target.month,
-            bucket_index=target.bucket_index,
-            start_time=target.start_time,
-            end_time=target.end_time,
-            gift=0.0,
-            guard=0.0,
-            super_chat=0.0,
-            blind_box_count=0,
-            blind_box_profit=0,
-            avg_concurrency=None,
-            max_concurrency=None,
-            sample_count=0,
-            payer_count=0,
-        ).on_duplicate_key_update(updates)
-        session.execute(stmt)
+        ended_at = _lock_parent_end(session, target) if counts.audience is not None else None
+        archived = _find_archived_bucket(session, target.month, target.session_id, target.bucket_index)
+        if archived:
+            _add_to_archived_bucket(session, archived, target, counts)
+        else:
+            values, updates = upsert_fields(model, counts)
+            stmt = insert(model).values(
+                **values,
+                session_id=target.session_id,
+                room_id=target.room_id,
+                month=target.month,
+                bucket_index=target.bucket_index,
+                start_time=target.start_time,
+                end_time=target.end_time,
+                gift=0.0,
+                guard=0.0,
+                super_chat=0.0,
+                blind_box_count=0,
+                blind_box_profit=0,
+                avg_concurrency=None,
+                max_concurrency=None,
+                sample_count=0,
+                payer_count=0,
+            ).on_duplicate_key_update(updates)
+            session.execute(stmt)
+        if ended_at and counts.audience is not None:
+            table = archived[0] if archived else model.__tablename__
+            total = session.scalar(text(
+                f"SELECT danmaku_count FROM `{table}` WHERE session_id=:sid AND bucket_index=:idx"
+            ), {"sid": target.session_id, "idx": target.bucket_index})
+            if total and total == counts.audience.total:
+                remember(session, "bucket", {f"bucket:{target.session_id}:{target.bucket_index}": total},
+                         ended_at=ended_at)
         session.commit()
         notify_history_change(target.month)
         return True
