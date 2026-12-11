@@ -173,10 +173,95 @@ def test_only_status_api_changes_ordinary_broadcast_state(duration_state, monkey
     handler.handle(client, {"cmd": "PREPARING", "roomid": str(ROOM), "send_time": int(ended.timestamp() * 1000)})
     assert runtime_state.LAST_STATUS[ROOM] == 1
     assert ROOM not in runtime_state.PENDING_SESSION_ENDS
-    poll(monkeypatch, ended, 0)
+    poll(monkeypatch, ended + datetime.timedelta(seconds=15), 0)
     assert runtime_state.LAST_STATUS[ROOM] == 0
     assert runtime_state.PENDING_SESSION_ENDS[ROOM] == ended
     assert runtime_state.CURRENT_SESSIONS[ROOM] == session_id
+
+
+@pytest.mark.parametrize("outcome", ["same", "offline", "restart", "180s", "181s"])
+def test_ws_boundaries_need_https_and_preserve_grace(duration_state, monkeypatch, outcome):
+    from app import event_ingestion
+
+    factory, _, _ = duration_state
+    now = START
+    ts = int(START.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
+    handler = MyHandler()
+    client = SimpleNamespace(room_id=ROOM, health_snapshot=lambda: {"authenticated": True, "connected_at": 1})
+    monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {ROOM: client})
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    monkeypatch.setattr(event_ingestion, "now_local", lambda: now)
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [ROOM])
+    candidates = {}
+    writes = []
+    monkeypatch.setattr(event_ingestion, "persist_payment", writes.append)
+
+    def signal(cmd, second):
+        nonlocal now
+        now = START + datetime.timedelta(seconds=second)
+        handler.handle(client, {"cmd": cmd, "roomid": str(ROOM), "live_time": ts + second,
+                                "send_time": (ts + second) * 1000})
+
+    def events(uid, second):
+        when = START + datetime.timedelta(seconds=second)
+        handler._on_danmaku(client, SimpleNamespace(timestamp=ts + second, uid=uid))
+        handler._record_payment(client, when, uid, "gift", 1000)
+
+    def observe(second, start):
+        nonlocal now
+        now = START + datetime.timedelta(seconds=second)
+        info = {"uid": 1234, "room_id": ROOM, "live_status": int(start is not None),
+                "live_time": ts + start if start is not None else 0}
+        monitoring_jobs._observe_room_status(ROOM, info, None, candidates, detail=False)
+
+    # This instance joined an existing broadcast, without receiving its LIVE.
+    observe(0, 0)
+    sid = runtime_state.CURRENT_SESSIONS[ROOM]
+    observe(15, 0)
+    events(1, 16)
+    signal("PREPARING", 18)
+    signal("PREPARING", 19)  # Repeated notification must preserve the first end.
+    events(2, 19)
+    assert runtime_state.LAST_STATUS[ROOM] == 1
+    assert ROOM not in runtime_state.PENDING_SESSION_ENDS
+    assert set(runtime_state.DANMAKU_PENDING[ROOM].senders[sid].counts) == {1}
+    if outcome == "offline":
+        observe(30, None)
+        observe(210, None)
+        with factory() as sql:
+            assert sql.get(LiveSession, sid).end_time == START + datetime.timedelta(seconds=18)
+        assert set(runtime_state.DANMAKU_PENDING[ROOM].senders[sid].counts) == {1}
+        assert [e.uid for e in writes if e.target] == [1]
+        return
+
+    signal("LIVE", 20)
+    events(3, 21)
+    signal("PREPARING", 22)  # Entire short broadcast between HTTPS observations.
+    events(4, 23)
+    if outcome == "same":
+        observe(30, 0)  # Original broadcast continues. Exclude only the WS-only broadcast.
+        assert runtime_state.CURRENT_SESSIONS[ROOM] == sid
+        assert set(runtime_state.DANMAKU_PENDING[ROOM].senders[sid].counts) == {1, 2, 4}
+        assert [e.uid for e in writes if e.target] == [1, 2, 4]
+        assert not runtime_state.PENDING_SESSION_ENDS
+    else:
+        restart = {"restart": 25, "180s": 198, "181s": 199}[outcome]
+        signal("LIVE", restart)
+        events(5, restart + 1)
+        observe(restart + 5, restart)
+        assert runtime_state.STREAM_STARTS[ROOM] == START + datetime.timedelta(seconds=restart)
+        assert ROOM not in runtime_state.WS_EVENT_BUFFERS
+        observe(restart + 20, restart)
+        current = runtime_state.CURRENT_SESSIONS[ROOM]
+        assert (current == sid) == (outcome != "181s")
+        assert runtime_state.STREAM_STARTS[ROOM] == START + datetime.timedelta(seconds=restart)
+        assert [e.uid for e in writes if e.target] == [1, 5]
+        assert writes[-1].target.session_id == current
+        assert writes[-1].token == writes[-2].token
+        expected = {1, 5} if current == sid else {5}
+        assert set(runtime_state.DANMAKU_PENDING[ROOM].senders[current].counts) == expected
+        assert totals(factory)[0] == 18
+    assert not runtime_state.WS_EVENT_BUFFERS
 
 
 @pytest.mark.parametrize("kind", ["WARNING", "CUT_OFF", "ROOM_LOCK"])

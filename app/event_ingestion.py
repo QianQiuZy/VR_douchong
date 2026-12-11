@@ -23,6 +23,7 @@ from . import (
     runtime_state,
     ws_metric_sampling,
 )
+from .live_startup import reported_start
 from .metrics_runtime import danmaku_bucket_target, queue_opening_payments
 from .blivedm.models.web import PopularityRedPocketV2NewMessage
 from .data_types import money, valid_room_id
@@ -30,7 +31,7 @@ from .payment_attribution import attribution, upstream_id
 from .repositories.payments import Payment, persist_payment
 from .repositories.entries import save_entries
 from .runtime_state import SHANGHAI
-from .ws_event_buffer import FUTURE_TOLERANCE, BucketPayments
+from .ws_event_buffer import FUTURE_TOLERANCE, BucketPayments, BufferSegment
 
 logger = logging.getLogger(__name__)
 
@@ -270,21 +271,30 @@ def _timestamp_to_datetime(value: float | str | None) -> datetime.datetime | Non
     return None
 
 
-def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.datetime) -> bool:
+def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.datetime,
+                      *, broadcast_start: datetime.datetime | None = None) -> bool:
     """Assign this window once. Return whether the caller should flush danmaku."""
     session_id = runtime_state.event_session(room_id)
-    if session_id is None or danmaku_bucket_target(session_id, start) is None:
+    window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
+    if window is None or session_id is None:
         return False
-    window = runtime_state.take_ws_buffer(room_id)
-    if window is None:
+    if window.events and danmaku_bucket_target(session_id, start) is None:
         return False
+    runtime_state.take_ws_buffer(room_id)
     latest = now + FUTURE_TOLERANCE
+    confirmed = broadcast_start or start
+    if window.tail is not None and window.tail.live_start == confirmed:
+        window.tail.released = (session_id, start, latest)
+    opening = window.opening
+    if opening is not None and (opening.live_start is None or opening.live_start <= confirmed):
+        # An HTTPS response for an earlier broadcast cannot admit a newer WS opening.
+        opening.released = (session_id, start, latest)
     payments = {}
     attachments = []
     pending = runtime_state.DANMAKU_PENDING.get(room_id)
     has_danmaku = False
-    for _, event_time, metrics, uid in window.events:
-        if not start <= event_time <= latest:
+    for _, event_time, metrics, uid, segment in window.events:
+        if segment.released is None or not start <= event_time <= latest:
             continue
         if isinstance(metrics, int):
             metrics_runtime.observe_concurrency(session_id, event_time, metrics, websocket=True)
@@ -320,6 +330,9 @@ class MyHandler(blivedm.BaseHandler):
     _batch: list[Payment] | None = None
 
     async def handle_async(self, client, command) -> None:
+        room = getattr(client, "tmp_room_id", client.room_id)
+        if runtime_state.ROOM_CLIENTS.get(room) is not client or not client.is_authenticated:
+            return
         self._batch = []
         try:
             self.handle(client, command)
@@ -361,14 +374,14 @@ class MyHandler(blivedm.BaseHandler):
 
     def _on_online_rank_count(self, client, command) -> None:
         data = command.get("data", {})
-        if not isinstance(data, dict) or runtime_state.ROOM_CLIENTS.get(client.room_id) is not client:
+        room_id = getattr(client, "tmp_room_id", client.room_id)
+        if not isinstance(data, dict) or runtime_state.ROOM_CLIENTS.get(room_id) is not client:
             return
         count = data.get("online_count", data.get("count"))
         if type(count) is not int or not 0 <= count <= 2_147_483_647:
             return
         if not client.health_snapshot().get("authenticated"):
             return
-        room_id = client.room_id
         session_id = runtime_state.event_session(room_id)
         if session_id is not None and runtime_state.LAST_STATUS.get(room_id) == 1:
             if metrics_runtime.session_integral(session_id) is not None:
@@ -384,13 +397,67 @@ class MyHandler(blivedm.BaseHandler):
             ws_metric_sampling.pushed(client.room_id, "fans", data.get("fans_club"))
 
     def _on_live_signal(self, client, command) -> None:
-        cmd = command.get("cmd")
+        room = getattr(client, "tmp_room_id", client.room_id)
+        if runtime_state.ROOM_CLIENTS.get(room) is not client or not client.health_snapshot().get("authenticated"):
+            return
+        cmd = command["cmd"].split(":", 1)[0]
         if cmd == "STOP_LIVE_ROOM_LIST":
             data = command.get("data", {})
             rooms = data.get("room_id_list") if isinstance(data, dict) else None
             if not isinstance(rooms, (tuple, list)) or client.room_id not in rooms:
                 return
-        ws_metric_sampling.pushed(client.room_id, "status", int(cmd == "LIVE"))
+            ws_metric_sampling.pushed(room, "status", 0)
+            return
+        if str(command.get("roomid", command.get("room_id"))) not in (str(room), str(client.room_id)):
+            return
+        now = now_local()
+        if runtime_state.LOCKED_ROOM_UNTIL.get(room, 0) > now.replace(tzinfo=SHANGHAI).timestamp():
+            return
+        ws_metric_sampling.pushed(room, "status", int(cmd == "LIVE"))
+        segment = runtime_state.STREAM_STARTS.get(room)
+        active = segment is not None and runtime_state.LAST_STATUS.get(room) == 1
+        window = runtime_state.WS_EVENT_BUFFERS.get(room)
+        if cmd == "LIVE":
+            start = reported_start(command, now + FUTURE_TOLERANCE)
+            key = str(command.get("live_key") or "")
+            if start is not None and active and start < segment:
+                return
+            if active and window is None and (start is None or start == segment):
+                return
+            if window is None:
+                window = runtime_state.await_live_segment(room)
+                window.opening = BufferSegment(start, key)
+            elif not window.announce_live(start, key):
+                return
+        else:
+            if not active and window is None:
+                return
+            end = _timestamp_to_datetime(command.get("send_time"))
+            if end is None or end > now + FUTURE_TOLERANCE:
+                end = now
+            end = min(end, now)
+            opening = window.opening if window else None
+            if (active and end < segment) or (opening and opening.live_start and end < opening.live_start):
+                return
+            if window is not None and opening is None:
+                return
+            if active and window is None:
+                window = runtime_state.await_live_segment(room)
+                window.end_at = end
+                previous_start = reported_start(runtime_state.LIVE_INFO.get(room, {}), now) or segment
+                window.tail = BufferSegment(previous_start)
+            if window is not None:
+                # Completed WS-only segments are ineligible even when a later
+                # HTTPS-confirmed broadcast reuses the same second or session ID.
+                window.opening = None
+        runtime_state.WS_SIGNAL_REVISIONS[room] = object()
+        if active:
+            # Invalidate an in-flight HTTP sample. The next status response
+            # settles the integral at the confirmed boundary or replays its tail.
+            integral = metrics_runtime.session_integral(runtime_state.event_session(room))
+            if integral is not None:
+                integral.generation += 1
+            runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room)
 
     _CMD_CALLBACK_DICT: ClassVar[dict] = {
         **blivedm.BaseHandler._CMD_CALLBACK_DICT,
@@ -414,31 +481,33 @@ class MyHandler(blivedm.BaseHandler):
 
     def _event_target(self, room, event_time):
         session_id = runtime_state.event_session(room)
-        if session_id is None or room in runtime_state.WS_EVENT_BUFFERS:
+        if session_id is None or room in runtime_state.PENDING_SESSION_ENDS or room in runtime_state.WS_EVENT_BUFFERS:
             return None
         target = danmaku_bucket_target(session_id, event_time)
         return target if target is None or event_time >= target.start_time else None
 
     def _record_payment(self, client, event_time, uid, category, coins, identities=(),
                         *, captured_owner=None, **fields):
-        room = client.room_id
+        room = getattr(client, "tmp_room_id", client.room_id)
         if not valid_room_id(room):
             return
         window = runtime_state.WS_EVENT_BUFFERS.get(room)
-        target = self._event_target(room, event_time)
-        if captured_owner is not None:
-            original_window, target_at_receive = captured_owner
-            if original_window is not window and target is not None:
-                # The original opening window may just have been assigned.
-                target = target if original_window and window is None else target_at_receive
-            else:
-                target = target_at_receive or target
-            if original_window is not window:
+        original_segment = None
+        if captured_owner is None:
+            target = self._event_target(room, event_time)
+        else:
+            original_window, original_segment, target = captured_owner
+            if original_segment is None or original_window is not window:
                 window = None
-        event = Payment.create(room, event_time, int(uid or 0), category, int(coins),
+            if original_segment is not None and original_segment.released is not None:
+                sid, start, end = original_segment.released
+                if start <= event_time <= end:
+                    target = danmaku_bucket_target(sid, event_time)
+        # Day/month receipts keep the canonical WS room ID, including for a configured short ID.
+        event = Payment.create(client.room_id, event_time, int(uid or 0), category, int(coins),
                                identities, target=target, **fields)
         if window is not None and target is None:
-            window.add(room, event_time, event, event.uid)
+            window.add(room, event_time, event, event.uid, segment=original_segment)
         if self._batch is not None and payment_writer.writer is not None:
             self._batch.append(event)
         elif payment_writer.writer is not None:
@@ -486,13 +555,14 @@ class MyHandler(blivedm.BaseHandler):
 
     def _on_danmaku(self, client, message) -> None:
         try:
-            room_id = client.room_id
+            room_id = getattr(client, "tmp_room_id", client.room_id)
             if room_id is None:
                 return
             if getattr(message, "is_mirror", False):
                 return
             window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
-            if window is None and runtime_state.LAST_STATUS.get(room_id, 0) != 1:
+            if window is None and (runtime_state.LAST_STATUS.get(room_id, 0) != 1
+                                   or room_id in runtime_state.SESSION_ATTRIBUTION_PAUSED):
                 return
             event_time = _timestamp_to_datetime(getattr(message, "timestamp", None)) or now_local()
             counts = DanmakuCounts.from_privilege_type(
@@ -584,7 +654,9 @@ class MyHandler(blivedm.BaseHandler):
             event_time = _timestamp_to_datetime(getattr(message, "start_time", None)) or now_local()
             identity = upstream_id(getattr(message, "payflow_id", ""))
             winner = int(message.uid or 0)
-            owner = (runtime_state.WS_EVENT_BUFFERS.get(client.room_id), self._event_target(client.room_id, event_time))
+            room = getattr(client, "tmp_room_id", client.room_id)
+            window = runtime_state.WS_EVENT_BUFFERS.get(room)
+            owner = (window, window.current if window else None, self._event_target(room, event_time))
 
             def write():
                 award = ""

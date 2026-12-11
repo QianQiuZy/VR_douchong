@@ -81,13 +81,20 @@ INVALID_DURATION_SESSIONS: dict[int, int] = {}
 FORCED_OFFLINE_AT: dict[int, datetime.datetime] = {}
 DANMAKU_RECOVERY_ROOMS: set[int] = set()
 DANMAKU_PENDING: dict[int, PendingDanmaku] = {}
-# Rooms waiting for an HTTP-confirmed broadcast segment.
+# WS evidence for the current HTTP-confirmed segment and in-flight status requests.
+WS_SIGNAL_REVISIONS: dict[int, object] = {}
 WS_EVENT_BUFFERS: dict[int, RoomEventBuffer] = {}
 
 
-def await_live_segment(room_id: int) -> None:
+def await_live_segment(room_id: int) -> RoomEventBuffer:
     if room_id not in WS_EVENT_BUFFERS:
         WS_EVENT_BUFFERS[room_id] = RoomEventBuffer()
+    return WS_EVENT_BUFFERS[room_id]
+
+
+def ws_end_hint(room_id: int) -> datetime.datetime | None:
+    window = WS_EVENT_BUFFERS.get(room_id)
+    return window.end_at if window is not None else None
 
 
 def take_ws_buffer(room_id: int) -> RoomEventBuffer | None:

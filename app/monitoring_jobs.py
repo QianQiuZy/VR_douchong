@@ -561,16 +561,22 @@ def _recover_open_session(room_id: int, open_session: tuple[int, datetime.dateti
 
     session_id, original_start = open_session
     ended = runtime_state.PENDING_SESSION_ENDS.get(room_id)
+    hinted_end = runtime_state.ws_end_hint(room_id)
     if ended is None:
         segment = runtime_state.STREAM_STARTS.setdefault(room_id, original_start)
         observed = max(segment, runtime_state.LAST_LIVE_OBSERVATIONS.get(session_id, segment))
-        if not changed and start <= observed:
+        ws_restart = (hinted_end is not None and segment < start and segment <= hinted_end
+                      and hinted_end.replace(microsecond=0) <= start)
+        if not changed and not ws_restart and start <= observed:
             # Legacy open rows can already contain payments/samples for this
             # reported segment. Keep their parent and original bucket origin.
             runtime_state.RECOVERED_LIVE_AT[room_id] = observed
             runtime_state.GUARD_FANS_QUEUE.put_nowait((room_id, None, None))
             return session_id
-        if changed and observed >= start:
+        if ws_restart:
+            # The start has second precision; PREPARING can carry milliseconds.
+            observed = min(hinted_end, start)
+        elif changed and observed >= start:
             baseline = runtime_state.RECOVERED_LIVE_AT.get(room_id, segment)
             samples = (segment, baseline, *runtime_state.RECENT_LIVE_AT.get(room_id, ()))
             observed = max(sample for sample in samples if segment <= sample < start)
@@ -578,7 +584,8 @@ def _recover_open_session(room_id: int, open_session: tuple[int, datetime.dateti
         ended = observed
     # The reported restart can be inside the grace period even if this process
     # returned later. A stale start before the interruption cannot prove that.
-    resumed_at = start if ended < start <= now else now
+    same_second_restart = ended == start and (changed or hinted_end is not None)
+    resumed_at = start if ended < start <= now or same_second_restart else now
     if (resumed_at - ended).total_seconds() > room_lifecycle.LIVE_SESSION_GRACE_SECONDS:
         room_lifecycle.finish_live_session(room_id, ended, lifecycle_dependencies())
         return None
@@ -633,14 +640,12 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             changed = False
     if status == 1 and start is None:
         metrics_runtime.pause_concurrency(runtime_state.event_session(room_id), now)
-        runtime_state.await_live_segment(room_id)
         runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
         if room_id not in runtime_state.FORCED_OFFLINE_AT and isinstance(info.get("title"), str):
             runtime_state.LIVE_INFO.setdefault(room_id, {})["title"] = info["title"]
         return False
     restored_same = False
     if status == 1 and (previous != 1 or changed):
-        runtime_state.await_live_segment(room_id)
         runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
         pending = room_id in runtime_state.PENDING_SESSION_ENDS and room_id in runtime_state.CURRENT_SESSIONS
         if changed and segment is not None and room_id in runtime_state.CURRENT_SESSIONS:
@@ -683,12 +688,12 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             logger.info("[%s] 直播间开播，开播时间%s", room_id, segment_start.isoformat(sep=" ", timespec="seconds"))
         runtime_state.RECOVERING_ROOMS.discard(room_id)
     elif status != 1:
-        runtime_state.await_live_segment(room_id)
         if room_id in runtime_state.RECOVERING_ROOMS:
             _restore_offline_room(room_id, now)
             runtime_state.RECOVERING_ROOMS.discard(room_id)
         elif previous == 1:
-            room_lifecycle.defer_live_session_finish(room_id, now, lifecycle_dependencies())
+            end = runtime_state.ws_end_hint(room_id) or now
+            room_lifecycle.defer_live_session_finish(room_id, end, lifecycle_dependencies())
     live_info = runtime_state.LIVE_INFO.setdefault(room_id, {})
     live_info["live_time"] = start.strftime("%Y-%m-%d %H:%M:%S") if start is not None else "0000-00-00 00:00:00"
     if isinstance(info.get("title"), str):
@@ -698,9 +703,11 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
     if status == 1 and not restored_same and room_id in runtime_state.CURRENT_SESSIONS:
         runtime_state.observe_live(room_id, runtime_state.CURRENT_SESSIONS[room_id], now)
     runtime_state.LAST_STATUS[room_id] = status
-    if status == 1 and room_id in runtime_state.WS_EVENT_BUFFERS:
+    if status == 0:
+        runtime_state.take_ws_buffer(room_id)
+    elif room_id in runtime_state.WS_EVENT_BUFFERS:
         segment = max(start, runtime_state.STREAM_STARTS.get(room_id, start))
-        if event_ingestion.release_ws_buffer(room_id, segment, now):
+        if event_ingestion.release_ws_buffer(room_id, segment, now, broadcast_start=start):
             flush_pending_danmaku_for_room(room_id, runtime_state.event_session(room_id))
     return True
 
@@ -726,10 +733,10 @@ def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms 
             start = reported_start(info, now)
             segment = runtime_state.STREAM_STARTS.get(room_id)
             previous = runtime_state.LIVE_INFO.get(room_id, {}).get("live_time")
+            window = runtime_state.WS_EVENT_BUFFERS.get(room_id)
             if (start and segment and start > segment and previous and start.strftime("%Y-%m-%d %H:%M:%S") > previous
-                    and pending_starts.get(room_id) != start):
-                # A single changed batch timestamp must not split a running session.
-                runtime_state.await_live_segment(room_id)
+                    and pending_starts.get(room_id) != start and not (window and window.corroborates_restart(start))):
+                # An uncorroborated batch timestamp still needs a second observation.
                 metrics_runtime.pause_concurrency(runtime_state.event_session(room_id), start)
                 pending_starts[room_id] = start
                 runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
@@ -753,8 +760,6 @@ async def monitor_all_rooms_status(startup: StartupRooms | None = None) -> None:
                 logger.warning("[LiveStatus] 读取未结束场次失败 error=%s", type(exc).__name__)
                 await asyncio.sleep(3)
                 continue
-            for room in room_config.get_room_ids():
-                runtime_state.await_live_segment(room)
             runtime_state.RECOVERING_ROOMS.update(open_rooms)
             runtime_state.SESSION_ATTRIBUTION_PAUSED.update(open_rooms)
             startup.inventory_ready.set()

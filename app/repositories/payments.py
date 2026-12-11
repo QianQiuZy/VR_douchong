@@ -154,7 +154,7 @@ def _attach(db, event, amounts, session_size, bucket_size):
 
         bucket_table = live_session_15m_stats_table_name(target.month)
         values = dict(
-            **bucket_keys, room_id=event.room_id, month=target.month, start_time=target.start_time,
+            **bucket_keys, room_id=target.room_id, month=target.month, start_time=target.start_time,
             end_time=end, payer_count=bucket_size or 0, gift=0, guard=0, super_chat=0,
             blind_box_count=0, blind_box_profit=0, danmaku_count=0, sample_count=0,
         )
@@ -172,7 +172,7 @@ def _attach(db, event, amounts, session_size, bucket_size):
         bucket = LiveSession15mStats
         payer_count = bucket_size or 0
         db.execute(insert(bucket).values(
-            **bucket_keys, **amounts, room_id=event.room_id, month=target.month,
+            **bucket_keys, **amounts, room_id=target.room_id, month=target.month,
             start_time=target.start_time, end_time=end, payer_count=payer_count,
             emoticon_danmaku_count=0,
             danmaku_user_count=0 if danmaku_metrics.covered(target.start_time, cached_only=True) else None,

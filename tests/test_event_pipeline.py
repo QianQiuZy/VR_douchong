@@ -152,6 +152,40 @@ def test_super_chat_buffers_attribution_until_live_status_confirms(monkeypatch):
     assert original.steel and original.sc_log == ("u", "sc")
 
 
+def test_delayed_guard_awards_keep_original_ws_segment(monkeypatch):
+    from app import room_lifecycle
+
+    room, sid = 305, 55
+    start = datetime.datetime(2026, 8, 30, 12)
+    ts = int(start.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
+    client = SimpleNamespace(room_id=room, health_snapshot=lambda: {"authenticated": True, "connected_at": 1})
+    monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {room: client})
+    monkeypatch.setattr(runtime_state, "STREAM_STARTS", {})
+    monkeypatch.setattr(event_ingestion, "now_local", lambda: start)
+    handler = event_ingestion.MyHandler()
+    writes, delayed = [], []
+    monkeypatch.setattr(event_ingestion, "persist_payment", writes.append)
+    monkeypatch.setattr(handler, "_wait_for_attribution", delayed.append)
+    room_lifecycle.ensure_room_state(room)
+
+    def guard(uid):
+        handler._on_user_toast_v2(client, SimpleNamespace(price=1900, start_time=ts, uid=uid, num=1,
+                                                          guard_level=3, username="viewer"))
+    live = {"cmd": "LIVE", "roomid": room, "live_time": ts}
+    guard(1)  # Received before LIVE.
+    handler.handle(client, live)
+    guard(2)
+    handler.handle(client, {"cmd": "PREPARING", "roomid": room, "send_time": ts * 1000})
+    handler.handle(client, live)
+    guard(3)
+    runtime_state.CURRENT_SESSIONS[room] = sid
+    metrics_runtime.start_session(sid, room, start)
+    event_ingestion.release_ws_buffer(room, start, start)
+    for write in delayed:
+        write()
+    assert [(e.uid, e.target.session_id if e.target else None) for e in writes] == [(1, None), (2, None), (3, sid)]
+
+
 def test_handler_ignores_malformed_and_unknown_events():
     client = SimpleNamespace(room_id=302)
     handler = event_ingestion.MyHandler()

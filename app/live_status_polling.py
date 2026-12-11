@@ -105,6 +105,7 @@ class LiveStatusPoller:
                 await asyncio.sleep(max(0.0, next_request - loop.time()))
 
     async def _check_base(self, batch: list[int]) -> None:
+        revisions = {room: runtime_state.WS_SIGNAL_REVISIONS.get(room) for room in batch}
         rows = await bilibili_gateway.fetch_status_batch(batch)
         configured = set(room_config.get_room_ids())
         current = [room for room in batch if room in configured]
@@ -122,7 +123,8 @@ class LiveStatusPoller:
             if valid_room_status(info, room):
                 self.uid_fallback.discard((room,))
                 self.detail.discard((room,))
-            self.observe(room, info, False)
+            if revisions[room] is runtime_state.WS_SIGNAL_REVISIONS.get(room):
+                self.observe(room, info, False)
 
     async def poll_uids(self) -> None:
         while True:
@@ -145,6 +147,8 @@ class LiveStatusPoller:
                 requested = self._current_uid_groups(batch)
                 if not requested:
                     continue
+                revisions = {room: runtime_state.WS_SIGNAL_REVISIONS.get(room)
+                             for rooms in requested.values() for room in rooms}
                 rows = await bilibili_gateway.fetch_status_batch(list(requested), by_room=False)
                 # Recovery invalidates the original tokens, even if the room fails again.
                 for uid, rooms in self._current_uid_groups(requested).items():
@@ -155,7 +159,8 @@ class LiveStatusPoller:
                         for room in rooms:
                             if valid_room_status(info, room):
                                 self.detail.discard((room,))
-                            self.observe(room, info, False)
+                            if revisions[room] is runtime_state.WS_SIGNAL_REVISIONS.get(room):
+                                self.observe(room, info, False)
                 await asyncio.sleep(30 if len(uids) <= BATCH_SIZE else 15)
 
     def _current_uid_groups(self, batch: dict[int, dict[int, object]]) -> dict[int, dict[int, object]]:
@@ -174,7 +179,8 @@ class LiveStatusPoller:
     async def poll_details(self) -> None:
         async for batch in self.detail.batches(1):
             room, token = next(iter(batch.items()))
+            revision = runtime_state.WS_SIGNAL_REVISIONS.get(room)
             info = await bilibili_gateway._fetch_room_info(room, for_status=True)
-            if self.detail.active.get(room) is token:
+            if self.detail.active.get(room) is token and revision is runtime_state.WS_SIGNAL_REVISIONS.get(room):
                 self.observe(room, info, True)
             await asyncio.sleep(1)

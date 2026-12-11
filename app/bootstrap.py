@@ -337,6 +337,7 @@ async def main() -> None:
         payment_writer.writer = None
         for room_id in tuple(runtime_state.WS_EVENT_BUFFERS):
             runtime_state.take_ws_buffer(room_id)
+        runtime_state.WS_SIGNAL_REVISIONS.clear()
         await asyncio.to_thread(danmaku_recovery.finish_pending, unwritten_danmaku)
         await event_ingestion.entry_monitor.flush()
         snapshot_tasks = [snapshot.task for snapshot in runtime_state.SESSION_END_SNAPSHOTS.values()

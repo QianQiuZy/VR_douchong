@@ -1270,6 +1270,9 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
             is_blind_box=cost is not None,
         ))
 
+    client.health_snapshot = lambda: {"authenticated": True, "connected_at": 1}
+    monkeypatch.setitem(runtime_state.ROOM_CLIENTS, room, client)
+    handler.handle(client, {"cmd": "LIVE", "roomid": room, "live_time": timestamp})
     send_gift(-1, 10000, 99)
     send_gift(0, 2000, 101)
     send_gift(1, 1500, 101, cost=2000)
@@ -1287,7 +1290,6 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
     elapsed[0] = 45
     send_gift(46, 3000, 105)  # Upstream clock is one second ahead.
     send_gift(48, 4000, 106)  # Outside the replay tolerance.
-    assert monitoring_jobs._apply_room_status(room, offline, start)
     with factory() as sql:
         assert not sql.query(LiveSession).filter_by(room_id=room).count()
         assert sql.query(SuperChatLog).filter_by(room_id=room).count() == 1
@@ -1320,6 +1322,65 @@ def test_offline_ws_payments_and_danmaku_replay_at_confirmed_start(opening_ws, m
         assert sql.query(SuperChatLog).filter_by(room_id=room).count() == 1
 
 
+def test_preparing_and_live_in_one_poll_interval_resume_mysql_session(opening_ws, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from app import event_ingestion, monitoring_jobs
+
+    factory, first_day = opening_ws
+    room = 742004
+    start = first_day + datetime.timedelta(hours=12)
+    ts = int(start.replace(tzinfo=runtime_state.SHANGHAI).timestamp())
+    tick = start
+    client = SimpleNamespace(room_id=room, is_authenticated=True,
+                             health_snapshot=lambda: {"authenticated": True, "connected_at": 1})
+    monkeypatch.setitem(runtime_state.ROOM_CLIENTS, room, client)
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [room])
+    monkeypatch.setattr(event_ingestion, "now_local", lambda: tick)
+    deps = replace(monitoring_jobs.lifecycle_dependencies(), capture_end_snapshot=None)
+    monkeypatch.setattr(monitoring_jobs, "lifecycle_dependencies", lambda: deps)
+    candidates = {}
+    handler = event_ingestion.MyHandler()
+
+    def poll(second, live_start):
+        nonlocal tick
+        tick = start + datetime.timedelta(seconds=second)
+        monitoring_jobs._observe_room_status(room, {
+            "room_id": room, "uid": 123, "live_status": int(live_start is not None),
+            "live_time": ts + live_start if live_start is not None else 0,
+        }, None, candidates, detail=False)
+
+    def gift(second):
+        handler._on_gift(client, SimpleNamespace(
+            coin_type="gold", num=1, total_coin=1000, total_price=1000, is_blind_box=False,
+            timestamp=ts + second, uid=second, gift_name="gift", uname="QA", tid=f"test-{second}",
+        ))
+
+    poll(0, 0)
+    sid = runtime_state.CURRENT_SESSIONS[room]
+    poll(15, 0)
+    gift(16)
+    tick = start + datetime.timedelta(seconds=18)
+    handler.handle(client, {"cmd": "PREPARING", "roomid": str(room), "send_time": (ts + 18) * 1000})
+    gift(19)
+    tick = start + datetime.timedelta(seconds=24)
+    handler.handle(client, {"cmd": "LIVE", "roomid": room, "live_time": ts + 24})
+    gift(25)
+    with factory() as sql:
+        assert sql.get(LiveSession, sid).gift == 1
+    poll(30, 24)
+    assert runtime_state.CURRENT_SESSIONS[room] == sid
+    assert room not in runtime_state.WS_EVENT_BUFFERS
+    poll(45, None)
+    poll(226, None)
+    with factory() as sql:
+        row = sql.query(LiveSession).filter_by(room_id=room).one()
+        assert (row.id, row.start_time, row.end_time, row.gift) == (sid, start, start + datetime.timedelta(seconds=45), 2)
+        assert sql.get(LiveSession15mStats, (sid, 0)).gift == 2
+        daily = sql.get(RoomLiveStats, (room, start.date()))
+        assert (daily.duration, daily.gift) == (18 + 21, 3)
+
+
 @pytest.mark.parametrize("failure", ["lost_sql_ack", "redis_unavailable"])
 def test_opening_payment_retry_preserves_event_buckets(opening_ws, monkeypatch, failure):
     from dataclasses import replace
@@ -1338,7 +1399,7 @@ def test_opening_payment_retry_preserves_event_buckets(opening_ws, monkeypatch, 
     assert monitoring_jobs._apply_room_status(room, {"live_status": 0}, restart - datetime.timedelta(seconds=3))
     # An in-flight sample has already advanced the bucket past the earlier gift.
     metrics_runtime.record_concurrency(sid, boundary, 9)
-    window = runtime_state.WS_EVENT_BUFFERS[room]
+    window = runtime_state.await_live_segment(room)
     window.add(room, boundary, {"gift": 2}, 7)
     window.add(room, boundary - datetime.timedelta(seconds=1), {"gift": 3}, 7)
     window.add(room, restart - datetime.timedelta(seconds=1), {"gift": 100}, 9)
@@ -1382,7 +1443,7 @@ def test_opening_payments_survive_collector_restart(opening_ws, monkeypatch, req
     assert monitoring_jobs._apply_room_status(room, {"live_status": 0}, start)
     payments.persist_payment(payments.Payment.create(room, now, 101, "gift", 5000, ("legacy:1",)))
     # Exercise restoration of a v1.2.0 opening-payment journal in a new process.
-    runtime_state.WS_EVENT_BUFFERS[room].add(room, now, {"gift": 5}, 101)
+    runtime_state.await_live_segment(room).add(room, now, {"gift": 5}, 101)
 
     def interrupted_redis(*args):
         raise redis.ConnectionError("synthetic outage")

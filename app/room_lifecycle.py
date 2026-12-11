@@ -157,7 +157,6 @@ async def add_room_async(room_id: int, anchor_name: str, dependencies: Lifecycle
     if not room_config.add_room(room_id, anchor_name):
         return False, "房间已存在"
     ensure_room_state(room_id)
-    runtime_state.await_live_segment(room_id)
     RoomInfo.upsert(room_id, anchor_name=anchor_name)
     await dependencies.initialize_room(room_id)
     if runtime_state.aiohttp_session is None:
@@ -211,6 +210,7 @@ async def delete_room_async(room_id: int, dependencies: LifecycleDependencies) -
         runtime_state.LAST_STATUS,
         runtime_state.LIVE_INFO,
         runtime_state.LAST_RECONNECT,
+        runtime_state.WS_SIGNAL_REVISIONS,
         runtime_state.FANS_COUNT,
         runtime_state.GUARD_COUNTS,
         runtime_state.CONCURRENCY_CACHE,

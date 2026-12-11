@@ -55,6 +55,12 @@ class AuthenticatedLiveClient(BLiveClient):
         await super()._on_ws_connect()
 
     async def _on_ws_close(self) -> None:
+        from . import runtime_state
+
+        room = self.tmp_room_id
+        if runtime_state.ROOM_CLIENTS.get(room) is self and room in runtime_state.WS_EVENT_BUFFERS:
+            runtime_state.WS_EVENT_BUFFERS[room].receiving = False
+            runtime_state.WS_SIGNAL_REVISIONS[room] = object()
         planned_close = self._health_stop_requested and self._daily_reconnect_until is not None
         if not planned_close:
             # The first replacement attempt failed, possibly before a socket opened.
@@ -75,6 +81,11 @@ class AuthenticatedLiveClient(BLiveClient):
         self._health_last_message_at = time.time()
         await super()._on_ws_message(message)
 
+    @property
+    def is_authenticated(self) -> bool:
+        socket = self._websocket
+        return self._health_authenticated and socket is not None and not socket.closed
+
     def health_snapshot(self) -> dict:
         socket = self._websocket
         open_socket = socket is not None and not socket.closed
@@ -91,7 +102,7 @@ class AuthenticatedLiveClient(BLiveClient):
             disconnected_for = round(max(0, time.time() - self._health_disconnected_since), 3)
         return {
             "status": status, "running": self.is_running,
-            "authenticated": bool(open_socket and self._health_authenticated),
+            "authenticated": self.is_authenticated,
             "connected_at": health_events.timestamp(self._health_connected_at),
             "last_disconnected_at": health_events.timestamp(self._health_disconnected_at),
             "last_message_at": health_events.timestamp(self._health_last_message_at),

@@ -33,7 +33,7 @@
 | `WARNING` | 直接消费顶层 `roomid`、`send_time` | 作废当前片段的有效时长，不主动下播 |
 | `CUT_OFF` | 顶层 `room_id`、`send_time` | 强制停止当前片段，进入 180 秒宽限流程 |
 | `ROOM_LOCK` | 顶层 `room_id`、`send_time`、`expire` | 同强制下播并记录锁定到期，阻止滞后状态恢复 |
-| `LIVE` / `PREPARING` / `STOP_LIVE_ROOM_LIST` | `_on_live_signal` 接收开下播提示，停止列表须包含当前房间 | 调整状态查询优先级，开下播由 HTTP 轮询与生命周期模块确认 |
+| `LIVE` / `PREPARING` / `STOP_LIVE_ROOM_LIST` | `_on_live_signal` 接收开下播提示，停止列表须包含当前房间 | 调整查询优先级；`LIVE` 开启候选缓存，`PREPARING` 标记下播边界，由 HTTPS 确认归属 |
 | `ONLINE_RANK_V3`、PK、点赞等 | 部分为已知忽略，部分首次记录未知命令 | 当前没有对应业务入账或榜单 protobuf 模型 |
 
 内置库还注册开放平台 `LIVE_OPEN_PLATFORM_*` 回调，但本项目启动使用 Web 客户端，`MyHandler` 没有开放平台统计实现。不要把库具有的协议入口表述为本项目已启用功能。
@@ -110,7 +110,7 @@
 
 违规仅作废当前开播片段的有效时长，不撤回较早正常片段的贡献，也不删除金额或弹幕。强制下播按事件时间停止片段，锁定期间忽略滞后在播状态；解除后旧 `live_time` 不允许恢复有效计时。正好 180 秒仍可合并场次，超过 180 秒关闭原场次；重开会创建新的正常片段。
 
-`LIVE`、`PREPARING` 和命中当前房间的 `STOP_LIVE_ROOM_LIST` 用于与 HTTP 状态核对并调整查询优先级。启动、断线恢复、强制下播与宽限期到期沿用 `monitoring_jobs.py` 和 `room_lifecycle.py` 的定时流程。
+`LIVE`、`PREPARING` 和命中当前房间的 `STOP_LIVE_ROOM_LIST` 用于与 HTTP 状态核对并调整查询优先级。其中 `LIVE`、`PREPARING` 划分候选片段，HTTPS 确认后回放或过滤缓存；停止列表只影响轮询优先级。启动、断线恢复、强制下播与宽限期到期沿用 `monitoring_jobs.py` 和 `room_lifecycle.py` 的定时流程。
 
 ## 扩展解析时的核对顺序
 

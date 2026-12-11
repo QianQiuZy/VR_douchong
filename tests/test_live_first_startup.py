@@ -386,7 +386,8 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
                 assert kwargs["params"] == [("uids[]", "2"), ("uids[]", "1")]
                 await asyncio.Event().wait()  # Keep the fallback in flight through primary recovery.
             assert url == bilibili_gateway.ROOM_BASE_INFO_API
-            assert kwargs["params"] == [("req_biz", "web_room_componet"), ("room_ids", "20"), ("room_ids", "10")]
+            expected_order = ("10", "20") if allow_retry.is_set() else ("20", "10")
+            assert kwargs["params"] == [("req_biz", "web_room_componet"), *(("room_ids", r) for r in expected_order)]
             polled.append(url)
             if allow_retry.is_set():
                 rows = {str(room): {"uid": room // 10, "room_id": room, "live_status": int(room == 10),
@@ -404,7 +405,8 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
             started.append(room)
             async def wait_connected():
                 authenticated.append(room)
-            runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(wait_connected=wait_connected)
+            runtime_state.ROOM_CLIENTS[room] = SimpleNamespace(room_id=room, wait_connected=wait_connected,
+                health_snapshot=lambda: {"authenticated": True, "connected_at": 1})
 
         async def tick(seconds):
             if round(seconds) == 15 and polled:
@@ -445,6 +447,9 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
                 assert runtime_state.LAST_STATUS == {10: 0, 20: 0}
                 assert runtime_state.CURRENT_SESSIONS == {}
                 assert 20 in runtime_state.SESSION_ATTRIBUTION_PAUSED
+                send(10, 1500000000, 99)  # Same event time as LIVE, but received before it.
+                assert not runtime_state.WS_EVENT_BUFFERS
+                handler.handle(runtime_state.ROOM_CLIENTS[10], {"cmd": "LIVE", "roomid": 10, "live_time": 1500000000})
                 send(10, 1499999999, 100)  # before confirmed start
                 send(10, 1500000000, 101)
                 send(10, 1500000060, 102, mirror=True)
@@ -458,7 +463,7 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
                 send(20, 1500000910, 105)
                 info = {"room_id": 10, "uid": 1, "live_status": 1, "live_time": 1500000000}
                 monitoring_jobs._observe_room_status(10, info, None, {}, detail=False)
-                assert set(runtime_state.WS_EVENT_BUFFERS) == {20}
+                assert not runtime_state.WS_EVENT_BUFFERS
                 assert flushes == [(10, 10)]
                 assert 20 not in runtime_state.DANMAKU_PENDING
                 pending = runtime_state.DANMAKU_PENDING[10]
@@ -470,6 +475,88 @@ def test_startup_connects_during_status_outage_and_recovers_without_reconnecting
                 tasks.cancel_scope.cancel()
 
     asyncio.run(scenario())
+
+
+def test_short_broadcast_between_polls_and_late_status_response(monkeypatch):
+    from app.live_status_polling import LiveStatusPoller
+
+    room = 10
+    ts = 1500000000
+    client = SimpleNamespace(tmp_room_id=room, room_id=22110, is_authenticated=True,
+                             health_snapshot=lambda: {"authenticated": True, "connected_at": 1})
+    handler = event_ingestion.MyHandler()
+    pending = {}
+    monkeypatch.setattr(monitoring_jobs.room_config, "get_room_ids", lambda: [room])
+    monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {room: client})
+    monkeypatch.setattr(runtime_state, "ROOM_UIDS", {room: 123})
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    seen = []
+    def observe(r, info, detail):
+        seen.append(info["live_status"])
+        monitoring_jobs._observe_room_status(r, info, None, pending, detail=detail)
+
+    async def send(cmd, **fields):
+        await handler.handle_async(client, {"cmd": cmd, "roomid": str(client.room_id), **fields})
+
+    async def exchange(ids):
+        await send("LIVE", live_time=ts)
+        window = runtime_state.WS_EVENT_BUFFERS[room]
+        await send("LIVE", live_time=ts)
+        handler._on_danmaku(client, SimpleNamespace(timestamp=ts, uid=123))
+        await send("PREPARING", send_time=(ts + 2) * 1000)
+        handler._on_danmaku(client, SimpleNamespace(timestamp=ts + 2, uid=234))
+        assert len(window.events) == 1 and window.current is None
+        # This request began before the WS transitions. Its delayed answer
+        # must not resurrect the completed segment or consume the evidence.
+        return {str(client.room_id): {"room_id": client.room_id, "short_id": room, "uid": 123,
+                                      "live_status": 1, "live_time": ts}}
+
+    monkeypatch.setattr(bilibili_gateway, "fetch_status_batch", exchange)
+    asyncio.run(LiveStatusPoller(observe)._check_base([room]))
+    assert not seen and not runtime_state.CURRENT_SESSIONS
+    monitoring_jobs._observe_room_status(room, None, None, pending, detail=False)
+    assert room in runtime_state.WS_EVENT_BUFFERS
+    observe(room, {"room_id": room, "uid": 123, "live_status": 0}, False)
+    assert not runtime_state.WS_EVENT_BUFFERS and not runtime_state.DANMAKU_PENDING
+    assert not runtime_state.CURRENT_SESSIONS
+    writes = []
+    monkeypatch.setattr(event_ingestion, "persist_payment", writes.append)
+    asyncio.run(send("LIVE", live_time=ts + 3))
+    when = datetime.datetime.fromtimestamp(ts + 3, runtime_state.SHANGHAI).replace(tzinfo=None)
+    handler._record_payment(client, when, 1, "gift", 1000)
+    observe(room, {"room_id": room, "uid": 123, "live_status": 1, "live_time": ts + 3}, False)
+    original, attachment = writes
+    assert original.room_id == attachment.room_id == client.room_id
+    assert original.token == attachment.token and attachment.target.room_id == room
+
+
+def test_opening_requires_current_authenticated_room_and_https(monkeypatch):
+    room, ts = 71, 1500000000
+    health = {"authenticated": False, "connected_at": 1}
+    client = SimpleNamespace(room_id=room, health_snapshot=lambda: health)
+    handler = event_ingestion.MyHandler()
+    monkeypatch.setattr(runtime_state, "ROOM_CLIENTS", {room: client})
+    monkeypatch.setattr(runtime_state, "DANMAKU_PENDING", {})
+    monkeypatch.setattr(monitoring_jobs, "flush_pending_danmaku_for_room", lambda *args: None)
+    command = {"cmd": "LIVE", "roomid": room, "live_time": ts}
+    handler.handle(client, command)
+    health["authenticated"] = True
+    handler.handle(SimpleNamespace(room_id=room), command)
+    handler.handle(client, {**command, "roomid": 999})
+    handler.handle(client, {"cmd": "STOP_LIVE_ROOM_LIST", "data": {"room_id_list": [room]}})
+    assert not runtime_state.WS_EVENT_BUFFERS
+    handler.handle(client, command)
+    handler._on_danmaku(client, SimpleNamespace(timestamp=ts + 1, uid=1))
+    assert not runtime_state.CURRENT_SESSIONS
+    assert monitoring_jobs._apply_room_status(room, {"live_status": 2}, monitoring_jobs._now())
+    assert not runtime_state.WS_EVENT_BUFFERS and not runtime_state.DANMAKU_PENDING
+    handler.handle(client, command)
+    for delta in (0, 2):
+        handler._on_danmaku(client, SimpleNamespace(timestamp=ts + delta, uid=delta + 1))
+    # The API is authoritative even when the WS start differs by a second.
+    assert monitoring_jobs._apply_room_status(room, {"live_status": 1, "live_time": ts + 1}, monitoring_jobs._now())
+    assert runtime_state.DANMAKU_PENDING[room].senders[room].counts == {3: 1}
+    assert not runtime_state.WS_EVENT_BUFFERS
 
 
 def test_ws_event_buffer_expires_idle_rooms_and_bounds_each_room(monkeypatch, caplog):

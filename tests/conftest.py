@@ -208,6 +208,7 @@ def isolated_end_snapshots(monkeypatch):
     monkeypatch.setattr(runtime_state, "LAST_LIVE_OBSERVATIONS", {})
     monkeypatch.setattr(runtime_state, "DANMAKU_RECOVERY_ROOMS", set())
     monkeypatch.setattr(runtime_state, "WS_EVENT_BUFFERS", {})
+    monkeypatch.setattr(runtime_state, "WS_SIGNAL_REVISIONS", {})
     monkeypatch.setattr(runtime_state, "RECOVERING_ROOMS", set())
     monkeypatch.setattr(runtime_state, "SESSION_ATTRIBUTION_PAUSED", set())
     monkeypatch.setattr(runtime_state, "RECOVERED_LIVE_AT", {})
