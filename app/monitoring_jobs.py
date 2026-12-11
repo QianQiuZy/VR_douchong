@@ -44,6 +44,7 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 STARTUP_AUTH_WAIT_SECONDS = 60
+CONCURRENCY_ROOM_INTERVAL_SECONDS = 0.1
 
 
 def _now() -> datetime.datetime:
@@ -421,14 +422,22 @@ async def guard_fans_refresh_scheduler() -> None:
         await asyncio.sleep(3600)
 
 
-async def _fallback_count(room_id, uid, session_id, state, generation) -> None:
+async def _fallback_count(room_id, uid, session_id, state, generation, started: asyncio.Event) -> None:
+    def still_current() -> bool:
+        return (
+            state.generation == generation
+            and runtime_state.LAST_STATUS.get(room_id) == 1
+            and runtime_state.event_session(room_id) == session_id
+            and metrics_runtime.session_integral(session_id) is state
+        )
+
+    started.set()
     with _isolate_job("concurrency_fallback", room_id):
-        if state.generation != generation or runtime_state.event_session(room_id) != session_id:
+        if not still_current():
             return
+        state.due_ms = milliseconds(_now()) + VALID_MS
         count = await bilibili_gateway.fetch_contribution_count(uid, room_id)
-        if (count is not None and runtime_state.LAST_STATUS.get(room_id) == 1
-                and runtime_state.event_session(room_id) == session_id
-                and metrics_runtime.session_integral(session_id) is state and state.generation == generation):
+        if count is not None and still_current():
             metrics_runtime.observe_concurrency(session_id, _now(), count, websocket=False)
 
 
@@ -437,19 +446,24 @@ async def concurrency_fallback_scheduler() -> None:
     pending = {}
     async with asyncio.TaskGroup() as tasks:
         while True:
-            now = milliseconds(_now())
+            dispatched = False
             for room_id, session_id in tuple(runtime_state.CURRENT_SESSIONS.items()):
                 if runtime_state.LAST_STATUS.get(room_id) != 1 or runtime_state.event_session(room_id) != session_id:
                     continue
                 state = metrics_runtime.session_integral(session_id)
                 uid = runtime_state.ROOM_UIDS.get(room_id)
-                if state is None or uid is None or now < state.due_ms or room_id in pending:
+                if state is None or uid is None or room_id in pending or milliseconds(_now()) < state.due_ms:
                     continue
-                state.due_ms = now + VALID_MS
-                task = tasks.create_task(_fallback_count(room_id, uid, session_id, state, state.generation))
+                started = asyncio.Event()
+                task = tasks.create_task(_fallback_count(room_id, uid, session_id, state, state.generation, started))
                 pending[room_id] = task
                 task.add_done_callback(lambda _, rid=room_id: pending.pop(rid, None))
-            await asyncio.sleep(0.5)
+                # Space actual starts even when the event loop was delayed after create_task.
+                await started.wait()
+                dispatched = True
+                await asyncio.sleep(CONCURRENCY_ROOM_INTERVAL_SECONDS)
+            if not dispatched:
+                await asyncio.sleep(0.5)
 
 
 async def concurrency_poll_scheduler() -> None:
@@ -474,7 +488,7 @@ async def concurrency_poll_scheduler() -> None:
                 if (count is not None and runtime_state.event_session(room_id) == session_id
                         and runtime_state.LAST_STATUS.get(room_id, 0) == 1):
                     update_concurrency_cache(room_id, session_id, count)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(CONCURRENCY_ROOM_INTERVAL_SECONDS)
         await asyncio.sleep(15)
 
 

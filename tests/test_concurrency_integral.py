@@ -93,6 +93,50 @@ def test_room_deadline_and_late_http_result(broadcast, monkeypatch):
     assert metrics.concurrency_snapshot(room, sid, now()) == (300000 / 15001, 20, 0)
     assert metrics.session_integral(sid).samples == 2
 
+
+def test_simultaneous_ws_timeouts_stagger_http_starts(broadcast, monkeypatch):
+    room, sid, _, now, elapsed, _ = broadcast
+    start_ms = jobs.milliseconds(now())
+    for offset in range(1, 5):
+        runtime_state.CURRENT_SESSIONS[room + offset] = sid + offset
+        runtime_state.LAST_STATUS[room + offset] = 1
+        runtime_state.ROOM_UIDS[room + offset] = 5 + offset
+        metrics.start_session(sid + offset, room + offset, now(), integrated=True)
+
+    elapsed[0] = 15000  # All five rooms reach their WS deadline together.
+    calls = []
+    release = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def fetch(uid, rid):
+        calls.append((rid, elapsed[0]))
+        if rid == room:
+            await release.wait()  # A slow response must not hold up the next room.
+        return 12
+
+    async def tick(seconds):
+        await real_sleep(0)
+        if elapsed[0] == 15000 and calls:
+            metrics.observe_concurrency(sid + 1, now(), 22, websocket=True)
+            runtime_state.LAST_STATUS[room + 2] = 0
+        if len(calls) >= 3 or elapsed[0] >= 16000:
+            release.set()
+            await real_sleep(0)
+            raise asyncio.CancelledError
+        elapsed[0] += round(seconds * 1000)
+
+    monkeypatch.setattr(jobs.bilibili_gateway, "fetch_contribution_count", fetch)
+    monkeypatch.setattr(jobs.asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(jobs.concurrency_fallback_scheduler())
+
+    assert calls == [(room, 15000), (room + 3, 15100), (room + 4, 15200)]
+    for rid, request_ms in calls:
+        state = metrics.session_integral(runtime_state.CURRENT_SESSIONS[rid])
+        assert state.due_ms == start_ms + request_ms + 15000
+        assert state.samples == 1
+
+
 def test_bucket_close_retries_pending_integral_before_forgetting_peak(broadcast, monkeypatch):
     room, sid, _, now, elapsed, push = broadcast
     elapsed[0] = 899000
