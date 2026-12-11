@@ -4,19 +4,30 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
 
 import pymysql
 import redis
 
 from . import config
 from .api_cache_payloads import PayloadBuilder
-from .api_cache_source import MONTHLY_TABLES, Snapshot, SnapshotReader
+from .api_cache_source import MONTHLY_TABLES, SnapshotReader
 from .api_cache_store import CacheStore, CacheUnavailable
 from .logging_setup import api_log_context
 from .repositories.tables import month_str, normalize_month_code
 
 _pending_history: set[str] = set()
 _pending_history_lock = threading.Lock()
+
+
+@dataclass(slots=True)
+class _HotSummary:
+    """Current-month inputs needed to publish annual reports between refreshes."""
+
+    month: str
+    stamp: float
+    base: dict[str, list[dict]]
+    months: set[str]
 
 
 def _flush_history_notifications(store) -> None:
@@ -43,7 +54,7 @@ class ApiCache:
         self.history_due: dict[str, float] = {}
         self.history_summaries: dict[str, bytes] = {}
         self.year_bodies: dict[str, dict[str, bytes]] = {}
-        self.hot_snapshot: Snapshot | None = None
+        self.hot_summary: _HotSummary | None = None
         self.last_hot = float("-inf")
         self.last_discovery = float("-inf")
         self.last_history_check = float("-inf")
@@ -77,7 +88,7 @@ class ApiCache:
     def refresh_hot(self, *, discover: bool = False) -> set[str]:
         started = time.monotonic()
         snapshot = self.reader.current(discover=discover)
-        previous_month = self.hot_snapshot.month if self.hot_snapshot else None
+        previous_month = self.hot_summary.month if self.hot_summary else None
         self.store.publish(snapshot.month, self.builder.build(snapshot), snapshot.stamp)
         if previous_month is not None and previous_month < snapshot.month:
             # Updating the old month's summary below is not a full historical read.
@@ -102,7 +113,7 @@ class ApiCache:
                     else:
                         self.history_due.setdefault(month, 0)
         self.room_info_revision = room_revision
-        self.hot_snapshot = snapshot
+        self.hot_summary = _HotSummary(snapshot.month, snapshot.stamp, snapshot.base, snapshot.months)
         self.refresh_years()
         self.last_hot = time.monotonic()
         if discover:
@@ -121,7 +132,7 @@ class ApiCache:
 
     def refresh_years(self, years: set[str] | None = None) -> None:
         """Publish annual summaries using retained month inputs; never call the reader."""
-        snapshot = self.hot_snapshot
+        snapshot = self.hot_summary
         if snapshot is None:
             return
         current = month_str()
@@ -152,12 +163,12 @@ class ApiCache:
 
     def verify_historical_years(self) -> None:
         """Repair damaged annual generations on the history poll, without SQL."""
-        if self.hot_snapshot is None:
+        if self.hot_summary is None:
             return
         current_year = month_str()[:4]
         for year, values in self.year_bodies.items():
             if year < current_year and not self.store.year_is_intact(year, values):
-                self.store.publish_year(year, values, self.hot_snapshot.stamp)
+                self.store.publish_year(year, values, self.hot_summary.stamp)
 
     def refresh_history(self, month: str) -> None:
         revision = self.store.history_revision(month)
@@ -176,7 +187,7 @@ class ApiCache:
         self.history_due.clear()
         self.history_summaries.clear()
         self.year_bodies.clear()
-        self.hot_snapshot = None
+        self.hot_summary = None
         self.builder = PayloadBuilder()
         self.historical_base.clear()
         self.room_info_revision = None

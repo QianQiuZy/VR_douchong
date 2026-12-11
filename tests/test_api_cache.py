@@ -5,6 +5,7 @@ import datetime
 import gzip
 import json
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
@@ -908,6 +909,37 @@ def test_unchanged_sc_payload_is_reused(store, monkeypatch):
     second = builder.build(value)
     rid = room_config.get_room_ids()[0]
     assert first[f"/gift/sc:{rid}"] is second[f"/gift/sc:{rid}"]
+
+
+def test_published_hot_detail_rows_can_be_released(store, monkeypatch):
+    class Rows(list):
+        pass
+
+    service = ApiCache(store)
+    row_refs = []
+
+    def current(*, discover):
+        value = snapshot(store)
+        for table, rows in value.tables.items():
+            value.tables[table] = Rows(rows)
+            row_refs.append(weakref.ref(value.tables[table]))
+        return value
+
+    monkeypatch.setattr(service.reader, "current", current)
+    service.refresh_hot()
+    assert all(ref() is None for ref in row_refs)
+
+
+def test_nested_hot_payload_reuses_body_until_a_bucket_changes():
+    builder = PayloadBuilder()
+    bucket = {"gift": 10.0}
+    payload = {"sessions": [{"stats_15m": [bucket]}]}
+    first = builder.body("room", payload, current=True)
+    assert builder.body("room", deepcopy(payload), current=True) is first
+    bucket["gift"] = 11.0
+    updated = builder.body("room", payload, current=True)
+    assert json.loads(gzip.decompress(updated)) == payload
+    assert updated != first
 
 
 def test_hot_payload_preserves_runtime_fields_and_historical_nulls(store, monkeypatch):

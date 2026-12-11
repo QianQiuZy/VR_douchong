@@ -81,7 +81,6 @@ class SnapshotReader:
         self.base: dict[str, list[dict]] = {}
         self.sc: dict[int, dict] = {}
         self.sc_revisions: dict[int, tuple[int, int, int]] = {}
-        self.buckets: dict[int, list[dict]] = {}
         self.current_month: str | None = None
         self.hot_months: set[str] = set()
         self.monthly_revisions: dict[str, tuple] = {}
@@ -285,7 +284,7 @@ class SnapshotReader:
             # Late danmaku retries can change closed buckets without changing the
             # parent row. Read buckets in one batch rather than silently freezing
             # their values; unchanged response bodies are reused by PayloadBuilder.
-            buckets = self.read_table("live_session_15m_stats", month)
+            tables["live_session_15m_stats"] = self.read_table("live_session_15m_stats", month)
 
             # Counts catch late commits/deletions; fingerprints catch in-place corrections.
             # Only changed rooms' SC lists are re-read, not the whole monthly SC payload.
@@ -331,9 +330,6 @@ class SnapshotReader:
             tables["room_entry_log"] = [row for row in entry_rows if row["event_time"] >= month_start]
             recent_entries = [row for row in entry_rows if recent_start <= row["event_time"] < snapshot_time]
         self.base = base
-        self.buckets = {}
-        for row in buckets:
-            self.buckets.setdefault(int(row["session_id"]), []).append(row)
         self.sc = (
             {}
             if discover
@@ -346,9 +342,6 @@ class SnapshotReader:
         self.sc.update({int(row["id"]): row for row in sc_rows})
         self.sc_revisions = new_counts
         self.current_month = month
-        tables["live_session_15m_stats"] = [
-            row for rows in self.buckets.values() for row in rows
-        ]
         tables["super_chat_log"] = list(self.sc.values())
         changed = {m for m in new_revisions.keys() | self.monthly_revisions.keys()
                    if new_revisions.get(m) != self.monthly_revisions.get(m)}

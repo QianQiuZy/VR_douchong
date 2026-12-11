@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import pickle
 from collections import defaultdict
 from decimal import Decimal
 from functools import cache
@@ -190,8 +192,7 @@ class PayloadBuilder:
         self.previous_sc: dict[int, list[dict]] = {}
         self.sc_bodies: dict[int, bytes] = {}
         self.current_month: str | None = None
-        self.previous_payloads: dict[str, dict] = {}
-        self.payload_bodies: dict[str, bytes] = {}
+        self.payload_bodies: dict[str, tuple[bytes, bytes]] = {}
         self.summary_inputs: dict[str, tuple[dict, set[int]]] = {}
 
     def year_values(self, year: str, base: dict) -> dict[str, bytes]:
@@ -221,13 +222,16 @@ class PayloadBuilder:
         return values
 
     def body(self, field: str, payload: dict, current: bool) -> bytes:
-        if current and self.previous_payloads.get(field) == payload:
-            return self.payload_bodies[field]
-        value = encode(payload)
-        if current:
-            self.previous_payloads[field] = payload
-            self.payload_bodies[field] = value
-        return value
+        if not current:
+            return encode(payload)
+        # Hash the typed values (including Decimal) without retaining their nested rows.
+        digest = hashlib.sha256(pickle.dumps(payload, protocol=5)).digest()
+        cached = self.payload_bodies.get(field)
+        if cached is not None and cached[0] == digest:
+            return cached[1]
+        body = encode(payload)
+        self.payload_bodies[field] = (digest, body)
+        return body
 
     def build(self, snapshot: Snapshot) -> dict[str, bytes]:
         from . import api_app
@@ -261,7 +265,6 @@ class PayloadBuilder:
         if current and self.current_month != month:
             self.previous_sc.clear()
             self.sc_bodies.clear()
-            self.previous_payloads.clear()
             self.payload_bodies.clear()
             self.current_month = month
         groups: dict[str, dict[int, list[dict]]] = {}
