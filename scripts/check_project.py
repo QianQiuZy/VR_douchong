@@ -34,6 +34,13 @@ def check_project() -> None:
     if not metadata["project"]["dependencies"] or not metadata["dependency-groups"]["dev"]:
         raise ValueError("Runtime and development dependencies must be declared")
 
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    pip_dependencies = [
+        line.strip() for line in requirements if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if sorted(pip_dependencies) != sorted(metadata["project"]["dependencies"]):
+        raise ValueError("requirements.txt must match [project].dependencies in pyproject.toml")
+
     paths = [ROOT / "main.py"]
     for directory in ("app", "tests", "scripts"):
         paths.extend((ROOT / directory).rglob("*.py"))

@@ -11,11 +11,17 @@
    cd VR_douchong
    ```
 
-2. 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) `0.11.7`，按锁文件创建独立环境：
+2. 准备独立的 Python 环境。使用项目固定的 [uv](https://docs.astral.sh/uv/getting-started/installation/) `0.11.7` 时，执行以下命令。
 
    ```bash
    uv python install
    uv sync --locked --no-dev
+   ```
+
+   使用 pip 或宝塔部署时，在应用的 Python 3.13.11 虚拟环境中运行以下命令。pip 会在声明的兼容范围内选择版本。
+
+   ```bash
+   python -m pip install -r requirements.txt
    ```
 
    部署基准为 **OpenCloudOS 9.2 x86-64、Python 3.13.11、MySQL 9.7.4 LTS**。`.python-version` 固定 Python 补丁版本，`pyproject.toml` 集中管理运行依赖、开发依赖、pytest 和 Ruff 配置，`uv.lock` 固定依赖版本。WSL 使用 Ubuntu 24.04 x86-64，并保持相同 Python 和锁文件；Windows 原生环境单独安装，不复用 WSL 虚拟环境。

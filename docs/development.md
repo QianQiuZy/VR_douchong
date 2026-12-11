@@ -53,7 +53,7 @@
 
 新建环境不继承全局包，Windows 环境与 WSL 分开；不复用其他仓库的依赖目录。已有 `.venv` 不随意重建：原本地环境 `include-system-site-packages = true`，因此使用新建 `.venv-ci` 验证。命令前设置 `UV_PROJECT_ENVIRONMENT=.venv-ci` 可保留旧环境；`scripts/check_project.py` 检查 Python 补丁版本和环境隔离，拒绝继承全局包的环境。
 
-修改依赖后执行 `uv lock` 并审查 `pyproject.toml` / `uv.lock` 差异。只有明确升级依赖时才使用 `uv lock --upgrade`；部署使用 `uv sync --locked --no-dev`，检查使用 `uv sync --locked --group dev`，防止运行时静默改变锁文件。旧 requirements 文件已移除，不再维护第二份依赖清单。
+修改依赖后执行 `uv lock` 并审查 `pyproject.toml` / `uv.lock` 差异。只有明确升级依赖时才使用 `uv lock --upgrade`；部署使用 `uv sync --locked --no-dev`，检查使用 `uv sync --locked --group dev`，防止运行时静默改变锁文件。调整 `[project].dependencies` 时，同步更新根目录 `requirements.txt`。两个文件声明相同的直接运行依赖和兼容范围，CI 会校验一致性。pip 按这些范围和上游包声明的间接依赖解析，uv 部署使用 `uv.lock` 中的精确版本。
 
 项目当前正式版本为 `1.2.1`，在 `main.py` 的 `__version__` 中维护。发布时同步 `pyproject.toml` 的项目版本并执行 `uv lock` 更新锁文件；`scripts/check_project.py` 静态读取版本并检查一致性，不为读取版本而导入或启动采集程序。内置 blivedm 继续独立维护库版本，不随项目发布版本变化。
 
@@ -65,7 +65,7 @@
 
 aiohttp 在处理 HTTP `Content-Encoding: br` 时调用有限长的 `process(data, max_length)`；旧 Brotli 仅支持单参数，会抛出 TypeError，随后包装为 ContentEncodingError / ClientPayloadError。上游已要求 Brotli/brotlicffi 至少 1.2（[变更记录](https://docs.aiohttp.org/en/stable/changes.html)）；本项目将 Brotli 下限由 1.1 收紧至 1.2，锁定版本保持 1.2.1，其他依赖及项目版本 1.0.4 保持不变。
 
-在实际启动解释器中检查 `python -m pip show aiohttp Brotli brotlicffi`，确认实际包路径及版本，不能由仓库锁文件推断线上安装情况。标准部署执行 `uv sync --locked --no-dev`；宝塔旧部署若使用 pip，在同一解释器中执行 `python -m pip install 'Brotli==1.2.1'`，随后重启采集进程。aiohttp 优先导入 brotlicffi（若已安装），所以还需确认其版本至少为 1.2；仅更新未被选中的 Brotli 无法修复旧 brotlicffi。
+在实际启动解释器中检查 `python -m pip show aiohttp Brotli brotlicffi`，确认实际包路径及版本，不能由仓库锁文件推断线上安装情况。标准部署执行 `uv sync --locked --no-dev`；宝塔旧部署若使用 pip，在同一解释器中执行 `python -m pip install 'Brotli>=1.2.1,<2'`，随后重启采集进程。aiohttp 优先导入 brotlicffi（若已安装），所以还需确认其版本至少为 1.2；仅更新未被选中的 Brotli 无法修复旧 brotlicffi。
 
 本地使用真实 Brotli 1.1.0 与 aiohttp 3.14.5 复现了相同的单参数 TypeError；同一 aiohttp 配合 Brotli 1.2.0 可完成有限长解压。回归测试 `test_bilibili_http_compression.py` 使用本地 HTTP 服务返回实际 Brotli 压缩的弹幕服务器配置，在锁定的 Brotli 1.2.1 环境中，通过共享会话与真实 `_init_host_server()` 验证自动解压和初始化。测试不访问 B 站或真实数据库；现场连接仍需部署后核验。HTTP 协商、WebSocket Brotli 解包和内置 blivedm 源码均不作修改。
 
