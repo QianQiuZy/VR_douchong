@@ -14,7 +14,8 @@ from dataclasses import replace
 import redis
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import ws_metric_sampling
+from . import metrics_runtime, ws_metric_sampling
+from .concurrency_integral import VALID_MS, milliseconds
 from . import (
     DanmakuCounts,
     PendingDanmaku,
@@ -138,9 +139,12 @@ def init_concurrency_cache(
     room_id: int,
     session_id: int,
     start_time: datetime.datetime | None = None,
+    integrated: bool = False,
 ) -> None:
-    runtime_state.CONCURRENCY_CACHE[room_id] = {"session_id": int(session_id), "total": 0, "samples": 0, "max": 0, "last": 0}
-    start_session(session_id, room_id, start_time or _now())
+    if not integrated:
+        runtime_state.CONCURRENCY_CACHE[room_id] = {"session_id": int(session_id), "total": 0,
+                                                    "samples": 0, "max": 0, "last": 0}
+    start_session(session_id, room_id, start_time or _now(), integrated=integrated)
 
 
 def update_concurrency_cache(room_id: int, session_id: int, count: int) -> None:
@@ -156,12 +160,8 @@ def update_concurrency_cache(room_id: int, session_id: int, count: int) -> None:
 
 
 def finalize_concurrency_cache(room_id: int, session_id: int | None) -> tuple[float | None, int | None]:
-    cache = runtime_state.CONCURRENCY_CACHE.get(room_id)
-    if not cache or session_id is None or cache.get("session_id") != session_id:
-        return None, None
-    samples = int(cache.get("samples", 0))
-    return (rounded_concurrency(int(cache.get("total", 0)) / samples) if samples else None,
-            int(cache.get("max", 0)) if samples else None)
+    result = metrics_runtime.concurrency_snapshot(room_id, session_id)
+    return (rounded_concurrency(result[0]), result[1]) if result else (None, None)
 
 
 def flush_pending_danmaku_for_room(
@@ -421,6 +421,37 @@ async def guard_fans_refresh_scheduler() -> None:
         await asyncio.sleep(3600)
 
 
+async def _fallback_count(room_id, uid, session_id, state, generation) -> None:
+    with _isolate_job("concurrency_fallback", room_id):
+        if state.generation != generation or runtime_state.event_session(room_id) != session_id:
+            return
+        count = await bilibili_gateway.fetch_contribution_count(uid, room_id)
+        if (count is not None and runtime_state.LAST_STATUS.get(room_id) == 1
+                and runtime_state.event_session(room_id) == session_id
+                and metrics_runtime.session_integral(session_id) is state and state.generation == generation):
+            metrics_runtime.observe_concurrency(session_id, _now(), count, websocket=False)
+
+
+async def concurrency_fallback_scheduler() -> None:
+    """Check each WS deadline independently, with at most one request per room in flight."""
+    pending = {}
+    async with asyncio.TaskGroup() as tasks:
+        while True:
+            now = milliseconds(_now())
+            for room_id, session_id in tuple(runtime_state.CURRENT_SESSIONS.items()):
+                if runtime_state.LAST_STATUS.get(room_id) != 1 or runtime_state.event_session(room_id) != session_id:
+                    continue
+                state = metrics_runtime.session_integral(session_id)
+                uid = runtime_state.ROOM_UIDS.get(room_id)
+                if state is None or uid is None or now < state.due_ms or room_id in pending:
+                    continue
+                state.due_ms = now + VALID_MS
+                task = tasks.create_task(_fallback_count(room_id, uid, session_id, state, state.generation))
+                pending[room_id] = task
+                task.add_done_callback(lambda _, rid=room_id: pending.pop(rid, None))
+            await asyncio.sleep(0.5)
+
+
 async def concurrency_poll_scheduler() -> None:
     while not runtime_state.ROOM_UIDS:
         logger.info("[Concurrency] 等待 UID 初始化...")
@@ -432,6 +463,8 @@ async def concurrency_poll_scheduler() -> None:
             uid = runtime_state.ROOM_UIDS.get(room_id)
             session_id = runtime_state.event_session(room_id)
             if uid is None or session_id is None:
+                continue
+            if metrics_runtime.session_integral(session_id) is not None:
                 continue
             with _isolate_job("concurrency_poll", room_id):
                 count = ws_metric_sampling.calibrated(room_id, "concurrency")
@@ -585,6 +618,7 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
             runtime_state.LIVE_INFO[room_id]["live_time"] = start.strftime("%Y-%m-%d %H:%M:%S")
             changed = False
     if status == 1 and start is None:
+        metrics_runtime.pause_concurrency(runtime_state.event_session(room_id), now)
         runtime_state.await_live_segment(room_id)
         runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
         if room_id not in runtime_state.FORCED_OFFLINE_AT and isinstance(info.get("title"), str):
@@ -627,7 +661,7 @@ def _apply_room_status(room_id: int, info: dict, now: datetime.datetime) -> bool
                 return False
             runtime_state.STREAM_STARTS[room_id] = start
             runtime_state.CURRENT_SESSIONS[room_id] = session_id
-            init_concurrency_cache(room_id, session_id, start)
+            init_concurrency_cache(room_id, session_id, start, True)
             runtime_state.GUARD_FANS_QUEUE.put_nowait((room_id, session_id, "start"))
             runtime_state.ATTENTION_QUEUE.put_nowait((room_id, session_id, "start", now.date()))
         if not restored_same:
@@ -682,6 +716,7 @@ def _observe_room_status(room_id: int, info: dict | None, startup: StartupRooms 
                     and pending_starts.get(room_id) != start):
                 # A single changed batch timestamp must not split a running session.
                 runtime_state.await_live_segment(room_id)
+                metrics_runtime.pause_concurrency(runtime_state.event_session(room_id), start)
                 pending_starts[room_id] = start
                 runtime_state.SESSION_ATTRIBUTION_PAUSED.add(room_id)
                 return

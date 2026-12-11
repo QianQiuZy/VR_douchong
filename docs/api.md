@@ -286,9 +286,9 @@
 | end_guard_3 | int 或 null | 下播时总督数量。 |
 | end_fans_count | int 或 null | 下播时粉丝团数量。 |
 | end_attention | int 或 null | 下播时粉丝数（attention）。 |
-| avg_concurrency | float 或 null | 平均同接，四舍五入至两位小数，未采样为 null。 |
+| avg_concurrency | float 或 null | 新场次按有效覆盖时长加权，保留两位小数，无有效时长为 null。升级前的场次沿用采样均值。 |
 | max_concurrency | int 或 null | 最大同接（若未采样则为 null）。 |
-| current_concurrency | int 或 null | 进行中直播的即时同接，历史场次为 null。 |
+| current_concurrency | int 或 null | 快照时最近有效的同接；新场次样本满 15 秒即过期，过期或已下播为 null。 |
 | stats_15m | array | 仅在请求 `stats_15m=1` 或 `stats_15m=true` 时返回。区间以本场开播时间为起点，无统计时返回 `[]`。 |
 
 `sessions[].danmaku` 包含与月报相同的字段。`total` 为整数，缺失时为 `0`。旧记录缺少的分类和人数为 `null`。`user_count` 按整场有效 UID 去重，同一 UID 跨区间只计一次。`dependency` 返回整场弹幕集中度，字段和精度与月报相同。
@@ -308,7 +308,7 @@
 | danmaku | object | 该 15 分钟区间的弹幕条数和去重发言人数。 |
 | avg_concurrency | float 或 null | 区间平均同接，四舍五入至两位小数。 |
 | max_concurrency | int 或 null | 区间最高同接。 |
-| sample_count | int | 区间同接采样次数。 |
+| sample_count | int | 本区间接受的同接观测数（有效 WS 推送及 HTTPS 兜底）。从上一桶延续的有效时长可贡献均值和峰值，次数归入观测到达的桶。 |
 | payer_count | int | 区间去重付费人数。 |
 
 `stats_15m[].danmaku` 包含 `total`、`emoticon`、`captain`、`admiral`、`governor`、`normal`、`user_count`。`total` 为整数，缺失时为 `0`。分类口径与月报相同，`user_count` 按该区间内的有效 UID 去重。旧记录缺少的分类和人数为 `null`。

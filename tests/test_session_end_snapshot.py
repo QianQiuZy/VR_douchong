@@ -9,7 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app import bilibili_gateway, bootstrap, monitoring_jobs, room_lifecycle, runtime_state
-from app.models import LiveSession
+from app.models import LiveSession, LiveSession15mStats
 from app.repositories import live_session_snapshots, live_sessions, session_duration
 
 ROOM = 123
@@ -20,6 +20,7 @@ END = datetime.datetime(2026, 10, 31, 23, 59)
 def end_state(monkeypatch):
     engine = create_engine("sqlite://")
     LiveSession.__table__.create(engine)
+    LiveSession15mStats.__table__.create(engine)
     factory = sessionmaker(bind=engine)
     for module in (live_sessions, live_session_snapshots, session_duration):
         monkeypatch.setattr(module, "Session", factory)

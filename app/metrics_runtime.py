@@ -9,9 +9,10 @@ import threading
 from collections import deque
 from dataclasses import dataclass, replace
 from decimal import Decimal
-
-from .data_types import money
 from uuid import uuid4
+
+from .concurrency_integral import ConcurrencyIntegral, VALID_MS, milliseconds
+from .data_types import money
 
 from redis import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -43,6 +44,10 @@ class _Bucket:
     super_chat: Decimal = Decimal(0)
     blind_box_count: int = 0
     blind_box_profit: int = 0
+    integral: ConcurrencyIntegral | None = None
+    area_ms: int = 0
+    covered_ms: int = 0
+    until_ms: int | None = None
     concurrency_total: int = 0
     sample_count: int = 0
     max_concurrency: int = 0
@@ -64,6 +69,7 @@ class _Bucket:
             or self.super_chat
             or self.blind_box_count
             or self.blind_box_profit
+            or self.covered_ms
             or self.sample_count
             or self.payer_count
         )
@@ -133,12 +139,14 @@ def _write_opening_payments(room_id: int) -> None:
     del _opening_payments[room_id]
 
 
-def start_session(session_id: int, room_id: int, start_time: datetime.datetime) -> None:
+def start_session(session_id: int, room_id: int, start_time: datetime.datetime,
+                  *, integrated: bool = False) -> None:
     """Create the first interval for a newly observed session."""
+    state = ConcurrencyIntegral(milliseconds(start_time) + VALID_MS) if integrated else None
     with _lock:
         _ = _buckets.setdefault(
             session_id,
-            _Bucket(session_id, room_id, start_time.strftime("%Y%m"), 0, start_time),
+            _Bucket(session_id, room_id, start_time.strftime("%Y%m"), 0, start_time, integral=state),
         )
 
 
@@ -152,10 +160,17 @@ def restore_session(session_id: int, room_id: int, start_time: datetime.datetime
         restored_at = now or datetime.datetime.now(runtime_state.SHANGHAI).replace(tzinfo=None)
         if runtime_state.LAST_LIVE_OBSERVATIONS.get(session_id, restored_at) > restored_at:
             runtime_state.LAST_LIVE_OBSERVATIONS[session_id] = restored_at
-        latest, total, samples, maximum, payers = read_open_metrics(
+        latest, total, samples, maximum, payers, integration = read_open_metrics(
             LiveSession15mStats, LiveSession, session_id, room_id if room_id in _opening_payments else None,
             restored_at=restored_at,
         )
+        weighted, area, covered, until = integration
+        if weighted:
+            bucket.integral = ConcurrencyIntegral(
+                due_ms=milliseconds(restored_at) + VALID_MS, area=int(area or 0),
+                covered_ms=int(covered or 0), samples=samples, maximum=maximum,
+                settled_ms=int(until or 0),
+            )
         if latest is not None:
             row, subtotal, included_token = latest
             # Pre-upgrade rows lack a poll checkpoint. Only metric-bearing
@@ -168,13 +183,18 @@ def restore_session(session_id: int, room_id: int, start_time: datetime.datetime
                 blind_box_count=row.blind_box_count, blind_box_profit=row.blind_box_profit,
                 concurrency_total=int(subtotal or 0), sample_count=row.sample_count,
                 max_concurrency=row.max_concurrency or 0, payer_count=row.payer_count,
-                included_payment_token=included_token,
+                included_payment_token=included_token, integral=bucket.integral,
+                area_ms=row.concurrency_area_ms or 0, covered_ms=row.concurrency_covered_ms or 0,
+                until_ms=row.concurrency_until_ms,
             )
-            bucket = saved if observed_end < saved.end_time else _new_bucket(saved)
+            # MySQL DATETIME can round a partial second up to the bucket boundary.
+            partial = saved.until_ms is not None and saved.until_ms < milliseconds(saved.end_time)
+            bucket = saved if partial or observed_end < saved.end_time else _new_bucket(saved)
         restore_session_payers(session_id, bucket.bucket_index, payers)
-        runtime_state.CONCURRENCY_CACHE[room_id] = {
-            "session_id": session_id, "total": total, "samples": samples, "max": maximum,
-        }
+        if not weighted:
+            runtime_state.CONCURRENCY_CACHE[room_id] = {
+                "session_id": session_id, "total": total, "samples": samples, "max": maximum,
+            }
         _buckets[session_id] = bucket
 
 
@@ -208,18 +228,17 @@ def _new_bucket(previous: _Bucket) -> _Bucket:
         previous.room_id,
         previous.month,
         previous.bucket_index + 1,
-        previous.end_time,
+        previous.end_time, integral=previous.integral,
     )
 
 
 def _flush(bucket: _Bucket, end_time: datetime.datetime) -> bool:
     if not bucket.has_data():
         return True
-    average = (
-        rounded_concurrency(bucket.concurrency_total / bucket.sample_count)
-        if bucket.sample_count
-        else None
-    )
+    total, weight = bucket.concurrency_total, bucket.sample_count
+    if bucket.integral is not None:
+        total, weight = bucket.area_ms, bucket.covered_ms
+    average = rounded_concurrency(total / weight) if weight else None
     if not LiveSession15mStats.upsert(
         session_id=bucket.session_id,
         room_id=bucket.room_id,
@@ -238,9 +257,12 @@ def _flush(bucket: _Bucket, end_time: datetime.datetime) -> bool:
         governor_danmaku_count=0,
         normal_danmaku_count=0,
         avg_concurrency=average,
-        max_concurrency=bucket.max_concurrency if bucket.sample_count else None,
+        max_concurrency=bucket.max_concurrency if bucket.sample_count or bucket.covered_ms else None,
         sample_count=bucket.sample_count,
-        concurrency_total=bucket.concurrency_total,
+        concurrency_total=bucket.concurrency_total if bucket.integral is None else None,
+        concurrency_area_ms=bucket.area_ms if bucket.integral is not None else None,
+        concurrency_covered_ms=bucket.covered_ms if bucket.integral is not None else None,
+        concurrency_until_ms=bucket.until_ms,
         payer_count=bucket.payer_count,
         preserve_payments=not bucket.payment_dirty,
     ):
@@ -270,14 +292,109 @@ def retry_failed_buckets() -> None:
     with _lock:
         for room_id in tuple(_opening_payments):
             _write_opening_payments(room_id)
-        for key, (bucket, end_time) in tuple(_failed_writes.items()):
-            if bucket.room_id not in _opening_payments and _flush(bucket, end_time):
-                del _failed_writes[key]
+        _write_pending_buckets()
 
 
-def _advance(bucket: _Bucket, event_time: datetime.datetime) -> _Bucket:
+def _write_pending_buckets(session_id: int | None = None) -> None:
+    for key, (bucket, end_time) in tuple(_failed_writes.items()):
+        if session_id is not None and key[0] != session_id:
+            continue
+        if bucket.room_id not in _opening_payments and _flush(bucket, end_time):
+            del _failed_writes[key]
+
+
+def _settle(bucket: _Bucket, at: datetime.datetime) -> None:
+    state = bucket.integral
+    if state is None or state.value is None:
+        return
+    area, elapsed = state.settle(milliseconds(at))
+    if elapsed:
+        bucket.area_ms += area
+        bucket.covered_ms += elapsed
+        bucket.max_concurrency = max(bucket.max_concurrency, state.value)
+        bucket.until_ms = state.settled_ms
+        bucket.dirty = True
+
+
+def session_integral(session_id: int | None) -> ConcurrencyIntegral | None:
+    bucket = _buckets.get(session_id)
+    return bucket.integral if bucket is not None else None
+
+
+def observe_concurrency(session_id: int, at: datetime.datetime, value: int, *, websocket: bool) -> None:
+    with _lock:
+        bucket = _buckets.get(session_id)
+        if bucket is None or bucket.integral is None:
+            return
+        state = bucket.integral
+        stamp = milliseconds(at)
+        if stamp < state.settled_ms or at < bucket.start_time:
+            return
+        bucket = _buckets[session_id] = _advance(bucket, at, defer_write=True)
+        _settle(bucket, at)
+        state.observe(stamp, value, websocket=websocket)
+        bucket.sample_count += 1
+        bucket.max_concurrency = max(bucket.max_concurrency, value)
+        bucket.until_ms = stamp
+        bucket.dirty = True
+
+
+def pause_concurrency(session_id: int | None, at: datetime.datetime) -> None:
+    with _lock:
+        state = session_integral(session_id)
+        if state is not None:
+            bucket = _buckets[session_id] = _advance(_buckets[session_id], at)
+            _settle(bucket, at)
+            state.value = None
+            state.generation += 1
+
+
+def concurrency_snapshot(
+    room_id: int, session_id: int | None, at: datetime.datetime | None = None,
+) -> tuple[float | None, int | None, int | None] | None:
+    """Read an average, peak and fresh current value without advancing the accumulator."""
+    with _lock:
+        state = session_integral(session_id)
+        if state is not None:
+            now = at or datetime.datetime.now(runtime_state.SHANGHAI).replace(tzinfo=None)
+            return state.snapshot(milliseconds(now))
+        cache = (runtime_state.CONCURRENCY_CACHE.get(room_id) or {}).copy()
+        if session_id is None or cache.get("session_id") != session_id:
+            return None
+        count = cache.get("samples", 0)
+        if not count:
+            return None, None, None
+        return cache.get("total", 0) / count, cache.get("max", 0), cache.get("last")
+
+
+def active_concurrency(room_id: int, session_id: int | None):
+    if session_id is None or session_id != runtime_state.CURRENT_SESSIONS.get(room_id):
+        return None
+    snapshot = concurrency_snapshot(room_id, session_id)
+    if snapshot is None:
+        return None
+    average, maximum, current = snapshot
+    if runtime_state.LAST_STATUS.get(room_id) != 1 or runtime_state.event_session(room_id) is None:
+        current = None
+    return rounded_concurrency(average), maximum, current
+
+
+def live_concurrency_fields(room_id, session_id, end_time, average, maximum, *, lookup=active_concurrency):
+    """Use the same session snapshot for cached and direct report variants."""
+    snapshot = lookup(room_id, session_id) if end_time is None else None
+    average, maximum, current = snapshot or (rounded_concurrency(average), maximum, None)
+    return {"avg_concurrency": average, "max_concurrency": maximum, "current_concurrency": current}
+
+
+def _advance(bucket: _Bucket, event_time: datetime.datetime, *, defer_write: bool = False) -> _Bucket:
     while event_time >= bucket.end_time:
-        _save_bucket(bucket, bucket.end_time)
+        _settle(bucket, bucket.end_time)
+        if defer_write:
+            # WS dispatch must not wait for SQL when a sample crosses the boundary.
+            if bucket.has_data():
+                _failed_writes[bucket.session_id, bucket.bucket_index] = (replace(bucket), bucket.end_time)
+        else:
+            _save_bucket(bucket, bucket.end_time)
         bucket = _new_bucket(bucket)
     return bucket
 
@@ -369,7 +486,9 @@ def checkpoint_session(session_id: int, when: datetime.datetime) -> None:
     with _lock:
         bucket = _buckets.get(session_id)
         if bucket is not None:
+            _write_pending_buckets(session_id)
             bucket = _advance(bucket, when)
+            _settle(bucket, when)
             _buckets[session_id] = bucket
             if bucket.dirty:
                 _save_bucket(bucket, when)
@@ -380,7 +499,12 @@ def flush_session(session_id: int | None, end_time: datetime.datetime) -> None:
     if session_id is None:
         return
     with _lock:
-        bucket = _buckets.pop(session_id, None)
+        bucket = _buckets.get(session_id)
         if bucket is not None:
-            bucket = _advance(bucket, end_time)
+            _write_pending_buckets(session_id)
+            bucket = _buckets[session_id] = _advance(bucket, end_time)
+            _settle(bucket, end_time)
             _save_bucket(bucket, end_time)
+            if bucket.integral is not None and any(sid == session_id for sid, _ in _failed_writes):
+                raise SQLAlchemyError(f"Concurrency checkpoint pending for session {session_id}")
+            del _buckets[session_id]

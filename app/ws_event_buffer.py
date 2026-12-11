@@ -24,7 +24,7 @@ class BucketPayments:
 
 class RoomEventBuffer:
     def __init__(self) -> None:
-        self.events: deque[tuple[float, datetime.datetime, DanmakuCounts | dict, int]] = deque(maxlen=ROOM_LIMIT)
+        self.events: deque[tuple[float, datetime.datetime, DanmakuCounts | dict | int, int]] = deque(maxlen=ROOM_LIMIT)
         self.timer: asyncio.TimerHandle | None = None
         self.overflowed = False
 
@@ -40,7 +40,7 @@ class RoomEventBuffer:
             delay = self.events[0][0] + WINDOW_SECONDS - now
             self.timer = asyncio.get_running_loop().call_later(delay, self._expire)
 
-    def add(self, room_id: int, event_time: datetime.datetime, metrics: DanmakuCounts | dict, uid: int) -> None:
+    def add(self, room_id: int, event_time: datetime.datetime, metrics: DanmakuCounts | dict | int, uid: int) -> None:
         now = monotonic()
         self._prune(now)
         if len(self.events) == ROOM_LIMIT and not self.overflowed:

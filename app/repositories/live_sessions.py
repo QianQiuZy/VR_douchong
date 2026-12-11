@@ -2,7 +2,7 @@ import datetime
 import json
 import logging
 
-from sqlalchemy import and_, case, update
+from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import load_only
 
@@ -80,6 +80,7 @@ def start_session(model, room_id: int, start_dt: datetime.datetime, title: str) 
             room_id=room_id,
             start_time=start_dt,
             end_time=None,
+            concurrency_integrated=1,
             emoticon_danmaku_count=0,
             danmaku_user_count=0 if danmaku_metrics.covered(start_dt) else None,
             danmaku_status="collecting",
@@ -215,6 +216,16 @@ def close_session_by_id(model, session_id: int | None, end_dt: datetime.datetime
     try:
         row = session.query(model).filter_by(id=session_id).with_for_update().first()
         if row and row.end_time is None:
+            if row.concurrency_integrated:
+                # Commit the final average and peak atomically with the close. The
+                # bucket checkpoints are durable even when the close itself is retried.
+                from ..models import LiveSession15mStats as Bucket
+                area, covered, maximum = session.execute(select(
+                    func.sum(Bucket.concurrency_area_ms), func.sum(Bucket.concurrency_covered_ms),
+                    func.max(Bucket.max_concurrency),
+                ).where(Bucket.session_id == session_id)).one()
+                row.avg_concurrency = rounded_concurrency(area / covered) if covered else None
+                row.max_concurrency = maximum
             row.end_time = end_dt
             row.danmaku_status = "pending"
             pending = runtime_state.DANMAKU_PENDING.get(row.room_id)

@@ -58,6 +58,7 @@ class LiveSession(Base):
     normal_danmaku_count = Column(Integer, default=0, nullable=True)
     payer_count = Column(Integer, default=0, nullable=False)
     duration_valid = Column(Integer, default=1, nullable=False)
+    concurrency_integrated = Column(Integer, nullable=True)
     duration_ledger = Column(Text, nullable=True)
     __table_args__ = (
         Index("idx_ls_room_month", "room_id", "month"),
@@ -212,6 +213,9 @@ class LiveSession15mStats(Base):
     normal_danmaku_count = Column(Integer, default=0, nullable=True)
     avg_concurrency = Column(Numeric(20, 2, asdecimal=False), nullable=True)
     max_concurrency = Column(Integer, nullable=True)
+    concurrency_area_ms = Column(BigInteger, nullable=True)
+    concurrency_covered_ms = Column(Integer, nullable=True)
+    concurrency_until_ms = Column(BigInteger, nullable=True)
     concurrency_total = Column(BigInteger, nullable=True)
     sample_count = Column(Integer, default=0, nullable=False)
     payer_count = Column(Integer, default=0, nullable=False)
@@ -252,6 +256,9 @@ class LiveSession15mStats(Base):
         payer_count: int,
         concurrency_total: int | None = None,
         preserve_payments: bool = False,
+        concurrency_area_ms: int | None = None,
+        concurrency_covered_ms: int | None = None,
+        concurrency_until_ms: int | None = None,
     ) -> bool:
         return upsert_stats(
             cls,
@@ -275,6 +282,9 @@ class LiveSession15mStats(Base):
             max_concurrency=max_concurrency,
             sample_count=sample_count,
             concurrency_total=concurrency_total,
+            concurrency_area_ms=concurrency_area_ms,
+            concurrency_covered_ms=concurrency_covered_ms,
+            concurrency_until_ms=concurrency_until_ms,
             preserve_payments=preserve_payments,
             payer_count=payer_count,
         )

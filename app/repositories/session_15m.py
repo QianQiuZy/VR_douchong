@@ -29,7 +29,7 @@ DANMAKU_COLUMNS = {
     "normal_danmaku_count",
 }
 
-METRIC_FIELDS = ("sample_count", "payer_count", "gift", "guard", "super_chat", "blind_box_count", "blind_box_profit")
+METRIC_FIELDS = ("sample_count", "concurrency_covered_ms", "payer_count", "gift", "guard", "super_chat", "blind_box_count", "blind_box_profit")
 
 
 def has_bucket_metrics(model):
@@ -44,8 +44,11 @@ def read_open_metrics(model, parent, session_id: int, pending_room: int | None =
     sample_sum = func.coalesce(model.concurrency_total, func.round(model.avg_concurrency * model.sample_count))
     with Session() as session:
         parent_payers = select(parent.payer_count).where(parent.id == session_id).scalar_subquery()
-        total, samples, maximum, payers = session.execute(
-            select(func.sum(sample_sum), func.sum(model.sample_count), func.max(model.max_concurrency), parent_payers)
+        method = select(parent.concurrency_integrated).where(parent.id == session_id).scalar_subquery()
+        total, samples, maximum, payers, weighted, area, covered, until = session.execute(
+            select(func.sum(sample_sum), func.sum(model.sample_count), func.max(model.max_concurrency), parent_payers,
+                   method, func.sum(model.concurrency_area_ms), func.sum(model.concurrency_covered_ms),
+                   func.max(model.concurrency_until_ms))
             .where(model.session_id == session_id)
         ).one()
         # Read the opening-payment cursor alongside the absolute totals after a restart.
@@ -61,7 +64,7 @@ def read_open_metrics(model, parent, session_id: int, pending_room: int | None =
         if restored_at is not None:
             query = query.where(model.start_time <= restored_at)
         latest = session.execute(query.order_by(model.bucket_index.desc()).limit(1)).first()
-    return latest, int(total or 0), int(samples or 0), int(maximum or 0), int(payers or 0)
+    return latest, int(total or 0), int(samples or 0), int(maximum or 0), int(payers or 0), (weighted, area, covered, until)
 
 
 def save_opening_payments(session_id, room_id, token, groups, session_size, bucket_sizes) -> None:
@@ -119,6 +122,9 @@ def upsert_stats(
     payer_count: int,
     concurrency_total: int | None = None,
     preserve_payments: bool = False,
+    concurrency_area_ms: int | None = None,
+    concurrency_covered_ms: int | None = None,
+    concurrency_until_ms: int | None = None,
 ) -> bool:
     """Replace one completed bucket idempotently."""
     gift = money("gift", gift)
@@ -149,6 +155,9 @@ def upsert_stats(
             "max_concurrency": max_concurrency,
             "sample_count": sample_count,
             "concurrency_total": concurrency_total,
+            "concurrency_area_ms": concurrency_area_ms,
+            "concurrency_covered_ms": concurrency_covered_ms,
+            "concurrency_until_ms": concurrency_until_ms,
             "payer_count": payer_count,
         }
         replace = {

@@ -55,6 +55,7 @@ from sqlalchemy.orm import Session as OrmSession
 
 from .data_types import valid_room_id
 from . import config, danmaku_metrics, health_check, room_config, room_visibility, rounded_concurrency, runtime_state
+from .metrics_runtime import active_concurrency, live_concurrency_fields
 from .api_cache_http import (
     GIFT_PATH,
     LIVE_SESSIONS_PATH,
@@ -920,11 +921,8 @@ def get_stats_current_month(_: None = Depends(report_admission), *, light: str |
             current_concurrency = None
             if status_val == 1:
                 session_id = runtime_state.CURRENT_SESSIONS.get(room_id)
-                cache = runtime_state.CONCURRENCY_CACHE.get(room_id)
-                if cache and cache.get("session_id") == session_id:
-                    samples = int(cache.get("samples", 0))
-                    if samples > 0:
-                        current_concurrency = cache.get("last")
+                snapshot = active_concurrency(room_id, session_id)
+                current_concurrency = snapshot[2] if snapshot else None
 
             # 当前守护数量 / 粉丝团数量（最新状态）
             guard_info = runtime_state.GUARD_COUNTS.get(room_id, {}) or {}
@@ -1142,18 +1140,6 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                 .all()
             )
             for r in rows:
-                avg_concurrency = r.avg_concurrency
-                max_concurrency = r.max_concurrency
-                current_concurrency = None
-                if r.end_time is None:
-                    cache = runtime_state.CONCURRENCY_CACHE.get(room_id)
-                    if cache and cache.get("session_id") == r.id:
-                        samples = int(cache.get("samples", 0))
-                        total = int(cache.get("total", 0))
-                        avg_concurrency = (total / samples) if samples > 0 else None
-                        max_concurrency = int(cache.get("max", 0)) if samples > 0 else None
-                        if runtime_state.LAST_STATUS.get(room_id, 0) == 1 and samples > 0:
-                            current_concurrency = cache.get("last")
                 out.append(
                     {
                         "start_time": r.start_time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1178,9 +1164,7 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                         "end_guard_3": r.end_guard_3,
                         "end_fans_count": r.end_fans_count,
                         "end_attention": r.end_attention,
-                        "avg_concurrency": rounded_concurrency(avg_concurrency),
-                        "max_concurrency": max_concurrency,
-                        "current_concurrency": current_concurrency,
+                        **live_concurrency_fields(room_id, r.id, r.end_time, r.avg_concurrency, r.max_concurrency),
                     }
                 )
                 if include_stats_15m:
@@ -1231,9 +1215,7 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                             "end_guard_3": row[21],
                             "end_fans_count": row[22],
                             "end_attention": row[23],
-                            "avg_concurrency": rounded_concurrency(row[24]),
-                            "max_concurrency": row[25],
-                            "current_concurrency": None,
+                            **live_concurrency_fields(room_id, row[0], row[2], row[24], row[25]),
                         }
                     )
                     if include_stats_15m:
@@ -1268,9 +1250,7 @@ def get_live_sessions_by_room_month(request: Request, _: None = Depends(report_a
                             "end_guard_3": r.end_guard_3,
                             "end_fans_count": r.end_fans_count,
                             "end_attention": r.end_attention,
-                            "avg_concurrency": rounded_concurrency(r.avg_concurrency),
-                            "max_concurrency": r.max_concurrency,
-                            "current_concurrency": None,
+                            **live_concurrency_fields(room_id, r.id, r.end_time, r.avg_concurrency, r.max_concurrency),
                         }
                     )
                     if include_stats_15m:

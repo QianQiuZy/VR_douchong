@@ -317,6 +317,7 @@ async def main() -> None:
         monitoring_jobs.danmaku_flush_scheduler(),
         danmaku_recovery.retry_scheduler(),
         monitoring_jobs.concurrency_poll_scheduler(),
+        monitoring_jobs.concurrency_fallback_scheduler(),
         pool_status_scheduler(),
         event_ingestion.entry_monitor.reload_scheduler(),
     )
@@ -330,6 +331,7 @@ async def main() -> None:
         await asyncio.gather(*workers, return_exceptions=True)
         await asyncio.gather(*(client.stop_and_close() for client in tuple(runtime_state.ROOM_CLIENTS.values())),
                              return_exceptions=True)
+        collection_stopped_at = _now()
         unwritten_danmaku = await danmaku_recovery.stop_collection()
         await payments.close()
         payment_writer.writer = None
@@ -344,7 +346,7 @@ async def main() -> None:
         await asyncio.gather(*snapshot_tasks, return_exceptions=True)
         runtime_state.SESSION_END_SNAPSHOTS.clear()
         try:
-            await asyncio.to_thread(_flush_active_metrics, _now())
+            await asyncio.to_thread(_flush_active_metrics, collection_stopped_at)
             await danmaku_recovery.drain(5)
         finally:
             if runtime_state.aiohttp_session:

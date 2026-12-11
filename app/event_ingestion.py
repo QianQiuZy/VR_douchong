@@ -17,6 +17,7 @@ from . import (
     PendingDanmaku,
     blivedm,
     config,
+    metrics_runtime,
     payment_writer,
     room_lock_events,
     runtime_state,
@@ -285,6 +286,9 @@ def release_ws_buffer(room_id: int, start: datetime.datetime, now: datetime.date
     for _, event_time, metrics, uid in window.events:
         if not start <= event_time <= latest:
             continue
+        if isinstance(metrics, int):
+            metrics_runtime.observe_concurrency(session_id, event_time, metrics, websocket=True)
+            continue
         target = danmaku_bucket_target(session_id, event_time)
         if isinstance(metrics, DanmakuCounts):
             if pending is None:
@@ -357,8 +361,22 @@ class MyHandler(blivedm.BaseHandler):
 
     def _on_online_rank_count(self, client, command) -> None:
         data = command.get("data", {})
-        if isinstance(data, dict):
-            ws_metric_sampling.pushed(client.room_id, "concurrency", data.get("online_count", data.get("count")))
+        if not isinstance(data, dict) or runtime_state.ROOM_CLIENTS.get(client.room_id) is not client:
+            return
+        count = data.get("online_count", data.get("count"))
+        if type(count) is not int or not 0 <= count <= 2_147_483_647:
+            return
+        if not client.health_snapshot().get("authenticated"):
+            return
+        room_id = client.room_id
+        session_id = runtime_state.event_session(room_id)
+        if session_id is not None and runtime_state.LAST_STATUS.get(room_id) == 1:
+            if metrics_runtime.session_integral(session_id) is not None:
+                metrics_runtime.observe_concurrency(session_id, now_local(), count, websocket=True)
+            else:
+                ws_metric_sampling.pushed(room_id, "concurrency", count)
+        elif (window := runtime_state.WS_EVENT_BUFFERS.get(room_id)) is not None:
+            window.add(room_id, now_local(), count, 0)
 
     def _on_realtime_room_metrics(self, client, command) -> None:
         data = command.get("data", {})

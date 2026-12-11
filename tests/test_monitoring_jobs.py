@@ -55,6 +55,15 @@ def test_fans_gateway_rejects_invalid_json(monkeypatch):
     assert asyncio.run(bilibili_gateway.fetch_fans_count(20, 10)) is None
 
 
+@pytest.mark.parametrize("data,expected", [
+    ({}, None), ({"count": None}, None), ({"count": -1}, None),
+    ({"count": False}, None), ({"count": 0}, 0), ({"count": "12"}, 12),
+])
+def test_concurrency_fallback_distinguishes_missing_from_zero(monkeypatch, data, expected):
+    stub_fans_response(monkeypatch, 200, {"code": 0, "data": data})
+    assert asyncio.run(bilibili_gateway.fetch_contribution_count(20, 10)) == expected
+
+
 async def drain(worker, queue):
     task = asyncio.create_task(worker())
     try:

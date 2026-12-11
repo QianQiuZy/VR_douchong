@@ -1575,11 +1575,12 @@ def test_old_archive_without_sender_columns_keeps_new_rows_readable(crossmonth_s
         conn.execute(text("UPDATE live_session_15m_stats_200101 SET avg_concurrency=8.7654"))
         conn.execute(text(
             "ALTER TABLE live_session MODIFY avg_concurrency FLOAT, "
-            "DROP COLUMN danmaku_status, DROP COLUMN emoticon_danmaku_count"
+            "DROP COLUMN danmaku_status, DROP COLUMN emoticon_danmaku_count, DROP COLUMN concurrency_integrated"
         ))
         conn.execute(text(
             "ALTER TABLE live_session_15m_stats MODIFY avg_concurrency FLOAT, "
-            "DROP COLUMN danmaku_user_count, DROP COLUMN emoticon_danmaku_count"
+            "DROP COLUMN danmaku_user_count, DROP COLUMN emoticon_danmaku_count, "
+            "DROP COLUMN concurrency_area_ms, DROP COLUMN concurrency_covered_ms, DROP COLUMN concurrency_until_ms"
         ))
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(database, "inspect", _ORIG_INSPECT)
@@ -1588,6 +1589,9 @@ def test_old_archive_without_sender_columns_keeps_new_rows_readable(crossmonth_s
     for table in ("live_session", "live_session_15m_stats"):
         hot = {col["name"]: col for col in schema.get_columns(table)}
         archive = {col["name"]: col for col in schema.get_columns(table + "_200101")}
+        extra = ("concurrency_integrated",) if table == "live_session" else (
+            "concurrency_area_ms", "concurrency_covered_ms", "concurrency_until_ms")
+        assert all(hot[name]["nullable"] for name in extra)
         assert hot["avg_concurrency"]["type"].scale == 2
         assert type(archive["avg_concurrency"]["type"]).__name__ == "FLOAT"
         assert "danmaku_user_count" in hot and "danmaku_user_count" not in archive
@@ -1646,6 +1650,9 @@ def test_hot_restart_continues_open_session_and_partial_bucket(services, monkeyp
 
     sid = LiveSession.start_session(room, start, "month boundary")
     assert sid is not None
+    # This fixture represents an already open, pre-integral session.
+    with factory.begin() as sql:
+        sql.get(LiveSession, sid).concurrency_integrated = None
     keys = [f"vr:payer:session:{sid}", *(f"vr:payer:bucket:{sid}:{i}" for i in range(3))]
     keys.extend(f"vr:payer:{period}:{date}:{room}" for period, date in
                 [("day", "20030131"), ("day", "20030201"), ("month", "200301"), ("month", "200302")])
@@ -2811,3 +2818,66 @@ def test_cross_month_archive_receipts_survive_redis_failure_and_late_payment(ser
         with engine.begin() as db:
             for table in archive_tables:
                 db.execute(text(f"DROP TABLE IF EXISTS `{table}`"))
+
+
+def test_integrated_session_checkpoint_restart_and_api_snapshots(services, monkeypatch):
+    from conftest import _ORIG_INSPECT
+    from app import metrics_runtime as metrics
+    from app.repositories import live_sessions, session_15m
+
+    store, _, factory, start = services
+    room = 48321
+    monkeypatch.setattr(live_sessions, "Session", factory)
+    monkeypatch.setattr(session_15m, "Session", factory)
+    monkeypatch.setattr(session_15m, "inspect", _ORIG_INSPECT)
+    monkeypatch.setattr(metrics, "restore_session_payers", lambda *_: None)
+    monkeypatch.setattr(metrics, "_buckets", {})
+    monkeypatch.setattr(metrics, "_failed_writes", {})
+    monkeypatch.setattr(runtime_state, "CONCURRENCY_CACHE", {})
+    sid = LiveSession.start_session(room, start, "WS integral")
+    assert sid
+    monkeypatch.setattr(runtime_state, "CURRENT_SESSIONS", {room: sid})
+    monkeypatch.setattr(runtime_state, "LAST_STATUS", {room: 1})
+    metrics.start_session(sid, room, start, integrated=True)
+
+    def at(sec):
+        return start + datetime.timedelta(seconds=sec)
+
+    # One WS value crosses the 15m boundary, the second remains fresh at shutdown.
+    metrics.observe_concurrency(sid, at(895), 100, websocket=True)
+    metrics.observe_concurrency(sid, at(905), 200, websocket=True)
+    metrics.checkpoint_session(sid, at(910))
+    metrics.checkpoint_session(sid, at(910))
+    metrics._buckets.clear()
+    metrics.restore_session(sid, room, start, now=at(920))
+    assert metrics.concurrency_snapshot(room, sid, at(920)) == (2000 / 15, 200, None)
+    metrics.observe_concurrency(sid, at(922), 50, websocket=True)
+    metrics.pause_concurrency(sid, at(927))
+    assert metrics.concurrency_snapshot(room, sid, at(930)) == (112.5, 200, None)
+    metrics.checkpoint_session(sid, at(927))
+    with factory() as sql:
+        assert sql.get(LiveSession, sid).concurrency_integrated == 1
+        rows = sql.query(LiveSession15mStats).filter_by(session_id=sid).order_by(LiveSession15mStats.bucket_index)
+        assert [(r.sample_count, r.concurrency_area_ms, r.concurrency_covered_ms,
+                 r.avg_concurrency, r.max_concurrency) for r in rows] == [
+            (1, 500000, 5000, 100, 100), (2, 1750000, 15000, 116.67, 200)]
+    cache = ApiCache(store)
+    try:
+        cache.refresh_hot(discover=True)
+        cache.store.ready()
+        body = json.loads(gzip.decompress(store.read(month_str(), LIVE_SESSIONS_WITH_STATS_CACHE_PATH, room)))
+        row, = body["sessions"]
+        assert (row["avg_concurrency"], row["max_concurrency"], row["current_concurrency"]) == (112.5, 200, None)
+        assert [b["avg_concurrency"] for b in row["stats_15m"]] == [100, 116.67]
+        monkeypatch.setattr(config, "API_CACHE_ENABLED", False)
+        with TestClient(api_app.app) as client:
+            direct = client.get("/gift/live_sessions", params={"room_id": room, "month": month_str(), "stats_15m": 1})
+        assert direct.status_code == 200
+        assert direct.json()["sessions"] == [row]
+    finally:
+        cache.reader.close()
+    metrics.flush_session(sid, at(927))
+    LiveSession.close_session_by_id(sid, at(927))
+    with factory() as sql:
+        closed = sql.get(LiveSession, sid)
+        assert (closed.avg_concurrency, closed.max_concurrency, closed.end_time) == (112.5, 200, at(927))

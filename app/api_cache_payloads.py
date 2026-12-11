@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal
+from functools import cache
 from types import SimpleNamespace
 
-from . import danmaku_metrics, room_config, rounded_concurrency, runtime_state
+from . import danmaku_metrics, room_config, runtime_state
+from .metrics_runtime import active_concurrency, live_concurrency_fields
 from .api_cache_http import (
     GIFT_LIGHT_CACHE_PATH,
     GIFT_PATH,
@@ -40,6 +42,7 @@ def summaries(
     session_rooms: set[int],
     *,
     empty: bool = False,
+    lookup=active_concurrency,
 ) -> list[dict]:
     from . import api_app
 
@@ -71,14 +74,9 @@ def summaries(
         )
         status = runtime_state.LAST_STATUS.get(rid, 0) if current else 0
         concurrency = None
-        cache = (runtime_state.CONCURRENCY_CACHE.get(rid) or {}).copy()
-        if (
-            current
-            and status == 1
-            and cache.get("session_id") == runtime_state.CURRENT_SESSIONS.get(rid)
-            and int(cache.get("samples", 0)) > 0
-        ):
-            concurrency = cache.get("last")
+        if current and status == 1:
+            sample = lookup(rid, runtime_state.CURRENT_SESSIONS.get(rid))
+            concurrency = sample[2] if sample else None
         value = {
             "room_id": rid,
             "anchor_name": room.get("anchor_name")
@@ -203,9 +201,9 @@ class PayloadBuilder:
         }
 
     def summary_values(
-        self, month: str, base: dict, aggregates: dict, rooms: set[int]
+        self, month: str, base: dict, aggregates: dict, rooms: set[int], *, lookup=active_concurrency
     ) -> dict[str, bytes]:
-        rows = summaries(month, base, aggregates, rooms)
+        rows = summaries(month, base, aggregates, rooms, lookup=lookup)
         values = {
             "/gift/by_month": encode(
                 [
@@ -238,7 +236,9 @@ class PayloadBuilder:
         current = month == month_str()
         aggregates = daily_aggregates(snapshot.tables["room_live_stats"])
         session_rooms = {int(row["room_id"]) for row in snapshot.tables["live_session"]}
-        values = self.summary_values(month, snapshot.base, aggregates, session_rooms)
+        # All response variants in this generation share each room's sampled tail.
+        lookup = cache(active_concurrency)
+        values = self.summary_values(month, snapshot.base, aggregates, session_rooms, lookup=lookup)
         entries = api_app._serialize_entry_rows(snapshot.tables.get("room_entry_log", []))
         by_room = defaultdict(list)
         by_uid = defaultdict(list)
@@ -363,19 +363,6 @@ class PayloadBuilder:
                         "max_concurrency",
                     )
                 }
-                concurrency = None
-                if current and row["end_time"] is None:
-                    cache = (runtime_state.CONCURRENCY_CACHE.get(rid) or {}).copy()
-                    if cache.get("session_id") == row["id"]:
-                        samples = int(cache.get("samples", 0))
-                        value["avg_concurrency"] = (
-                            int(cache.get("total", 0)) / samples if samples else None
-                        )
-                        value["max_concurrency"] = (
-                            int(cache.get("max", 0)) if samples else None
-                        )
-                        if samples and runtime_state.LAST_STATUS.get(rid, 0) == 1:
-                            concurrency = cache.get("last")
                 value.update(
                     start_time=api_app._format_optional_timestamp(row["start_time"]),
                     end_time=api_app._format_optional_timestamp(row["end_time"]),
@@ -384,8 +371,8 @@ class PayloadBuilder:
                     blind_box_profit=api_app._profit_display(
                         row.get("blind_box_profit")
                     ),
-                    avg_concurrency=rounded_concurrency(value["avg_concurrency"]),
-                    current_concurrency=concurrency,
+                    **live_concurrency_fields(rid, row["id"], row["end_time"], value["avg_concurrency"],
+                                              value["max_concurrency"], lookup=lookup),
                 )
                 sessions.append(value)
                 sessions_with_stats.append({

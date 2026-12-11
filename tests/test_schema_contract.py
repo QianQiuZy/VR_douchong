@@ -100,8 +100,10 @@ class TestSchemaTablesAndColumns:
 
         hot_changes = [sql for sql in statements if "`live_session_15m_stats`" in sql]
         archive_changes = [sql for sql in statements if "`live_session_15m_stats_202501`" in sql]
-        assert any("concurrency_total" in sql for sql in hot_changes)
-        assert not any("concurrency_total" in sql for sql in archive_changes)
+        for field in ("concurrency_total", "concurrency_area_ms", "concurrency_covered_ms", "concurrency_until_ms"):
+            assert any(field in sql for sql in hot_changes)
+            assert not any(field in sql for sql in archive_changes)
+        assert "ALTER TABLE `live_session` ADD COLUMN `concurrency_integrated` INT NULL" in statements
         assert any("captain_danmaku_count" in sql for sql in hot_changes)
         assert all("captain_danmaku_count" not in sql for sql in archive_changes)
         assert all("admiral_danmaku_count" not in sql for sql in archive_changes)
@@ -342,6 +344,7 @@ class TestSchemaTablesAndColumns:
             "emoticon_danmaku_count",
             "payer_count",
             "duration_valid",
+            "concurrency_integrated",
             "duration_ledger",
             "start_guard_1",
             "start_guard_2",
@@ -426,6 +429,9 @@ class TestSchemaTablesAndColumns:
             "avg_concurrency",
             "max_concurrency",
             "concurrency_total",
+            "concurrency_area_ms",
+            "concurrency_covered_ms",
+            "concurrency_until_ms",
             "sample_count",
             "payer_count",
         }

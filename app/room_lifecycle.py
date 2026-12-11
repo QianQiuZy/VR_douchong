@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import room_config, runtime_state
-from .metrics_runtime import flush_session
+from .concurrency_integral import VALID_MS, milliseconds
+from .metrics_runtime import flush_session, pause_concurrency, session_integral
 from .models import LiveSession, RoomInfo
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,8 @@ def finish_live_session(
     if session_id is not None:
         runtime_state.PENDING_SESSION_ENDS[room_id] = end_dt
     dependencies.flush_pending_danmaku(room_id, session_id)
+    integrated = session_integral(session_id) is not None
+    pause_concurrency(session_id, end_dt)
     average, maximum = dependencies.finalize_concurrency(room_id, session_id)
     flush_session(session_id, end_dt)
     LiveSession.close_session_by_id(session_id, end_dt)
@@ -77,7 +80,8 @@ def finish_live_session(
     runtime_state.RECOVERED_LIVE_AT.pop(room_id, None)
     runtime_state.RECENT_LIVE_AT.pop(room_id, None)
     runtime_state.INVALID_DURATION_SESSIONS.pop(room_id, None)
-    LiveSession.update_concurrency_by_id(session_id, avg_concurrency=average, max_concurrency=maximum)
+    if not integrated:
+        LiveSession.update_concurrency_by_id(session_id, avg_concurrency=average, max_concurrency=maximum)
     runtime_state.CONCURRENCY_CACHE.pop(room_id, None)
     snapshot = runtime_state.SESSION_END_SNAPSHOTS.get(session_id)
     if snapshot is not None:
@@ -94,6 +98,7 @@ def defer_live_session_finish(room_id: int, end_dt: datetime.datetime, dependenc
     if duration_str is not None or room_id in runtime_state.CURRENT_SESSIONS:
         runtime_state.PENDING_SESSION_ENDS[room_id] = end_dt
         session_id = runtime_state.CURRENT_SESSIONS.get(room_id)
+        pause_concurrency(session_id, end_dt)
         if session_id is not None and session_id not in runtime_state.SESSION_END_SNAPSHOTS:
             snapshot = runtime_state.SessionEndSnapshot(room_id, session_id)
             runtime_state.SESSION_END_SNAPSHOTS[session_id] = snapshot
@@ -113,6 +118,9 @@ def resume_interrupted_session(room_id: int, start_dt: datetime.datetime, now: d
     if session_id is None:
         return None
     segment_start = start_dt if interrupted_at < start_dt <= now else now
+    if (state := session_integral(session_id)) is not None:
+        pause_concurrency(session_id, interrupted_at)
+        state.due_ms = milliseconds(segment_start) + VALID_MS
     LiveSession.begin_duration_segment(session_id, segment_start)
     _discard_end_snapshot(session_id)
     runtime_state.INVALID_DURATION_SESSIONS.pop(room_id, None)
@@ -180,15 +188,18 @@ async def delete_room_async(room_id: int, dependencies: LifecycleDependencies) -
         runtime_state.LAST_LIVE_OBSERVATIONS.pop(session_id, None)
         _discard_end_snapshot(session_id)
         dependencies.flush_pending_danmaku(room_id, session_id)
-        flush_session(session_id, end_dt)
+        integrated = session_integral(session_id) is not None
+        pause_concurrency(session_id, end_dt)
+        average, maximum = dependencies.finalize_concurrency(room_id, session_id)
         try:
+            flush_session(session_id, end_dt)
             LiveSession.close_session_by_id(session_id, end_dt)
         except SQLAlchemyError as exc:
             # The room has already been removed from configuration. Finish its cleanup.
             logger.error("[delete] 场次关闭失败 room_id=%s session_id=%s error_type=%s",
                          room_id, session_id, type(exc).__name__)
-        average, maximum = dependencies.finalize_concurrency(room_id, session_id)
-        LiveSession.update_concurrency_by_id(session_id, avg_concurrency=average, max_concurrency=maximum)
+        if not integrated:
+            LiveSession.update_concurrency_by_id(session_id, avg_concurrency=average, max_concurrency=maximum)
         runtime_state.CONCURRENCY_CACHE.pop(room_id, None)
     runtime_state.RECOVERING_ROOMS.discard(room_id)
     runtime_state.SESSION_ATTRIBUTION_PAUSED.discard(room_id)

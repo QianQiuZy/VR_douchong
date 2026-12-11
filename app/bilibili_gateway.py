@@ -341,19 +341,22 @@ async def fetch_contribution_count(uid: int, room_id: int) -> int | None:
                 return None
             try:
                 payload = await response.json(content_type=None)
-            except ContentTypeError:
-                logger.warning("[Concurrency] room_id=%s 返回非 JSON，前 200 字：%s", room_id, (await response.text())[:200])
+            except (ContentTypeError, ValueError):
+                logger.warning("[Concurrency] room_id=%s 返回非 JSON", room_id)
                 return None
     except Exception as exc:
         logger.exception("[Concurrency] room_id=%s 请求异常: %s", room_id, type(exc).__name__, exc_info=False)
         return None
-    if payload.get("code") != 0:
-        logger.warning("[Concurrency] room_id=%s 接口返回异常: %s", room_id, payload)
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if type(code) is not int or code != 0:
+        logger.warning("[Concurrency] room_id=%s 无效业务响应 code=%s", room_id, code if type(code) is int else None)
         return None
-    try:
-        return int((payload.get("data") or {}).get("count", 0))
-    except (TypeError, ValueError):
-        return 0
+    data = payload.get("data")
+    count = data.get("count") if isinstance(data, dict) else None
+    if isinstance(count, str) and count.isascii() and count.isdecimal() and len(count) <= 10:
+        count = int(count)
+    return count if type(count) is int and 0 <= count <= 2_147_483_647 else None
+
 
 
 _fetch_room_info_and_update = fetch_room_info_and_update

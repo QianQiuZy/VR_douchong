@@ -90,6 +90,7 @@ def ensure_runtime_schema() -> None:
             "attachment_metrics_pending": "INT NOT NULL DEFAULT 0",
         },
         "live_session": {
+            "concurrency_integrated": "INT NULL",
             "duration_valid": "INT NOT NULL DEFAULT 1",
             "duration_ledger": "TEXT NULL",
             "avg_concurrency": "DECIMAL(20,2) NULL",
@@ -120,6 +121,9 @@ def ensure_runtime_schema() -> None:
             "max_concurrency": "INT NULL",
             "sample_count": "INT NOT NULL DEFAULT 0",
             "concurrency_total": "BIGINT NULL",
+            "concurrency_area_ms": "BIGINT NULL",
+            "concurrency_covered_ms": "INT NULL",
+            "concurrency_until_ms": "BIGINT NULL",
             "payer_count": "INT NOT NULL DEFAULT 0",
         },
         "room_stats_monthly": {
@@ -189,6 +193,9 @@ def ensure_runtime_schema() -> None:
                     if name not in {
                         "avg_concurrency",
                         "concurrency_total",
+                        "concurrency_area_ms",
+                        "concurrency_covered_ms",
+                        "concurrency_until_ms",
                         "danmaku_user_count",
                         "emoticon_danmaku_count",
                         "captain_danmaku_count",
