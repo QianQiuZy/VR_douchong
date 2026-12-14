@@ -3,6 +3,7 @@
 import datetime
 import logging
 import re
+from collections import namedtuple
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -13,6 +14,23 @@ from ..database import engine
 from ..runtime_state import SHANGHAI
 
 logger = logging.getLogger(__name__)
+
+
+BUCKET_FIELDS = (
+    "bucket_index", "start_time", "end_time", "gift", "guard", "super_chat",
+    "blind_box_count", "blind_box_profit", "danmaku_count", "captain_danmaku_count",
+    "admiral_danmaku_count", "governor_danmaku_count", "normal_danmaku_count",
+    "avg_concurrency", "max_concurrency", "sample_count", "payer_count", "danmaku_user_count",
+    "emoticon_danmaku_count",
+)
+
+
+# The cache reader and the direct report must project exactly the same metric order.
+BucketRow = namedtuple("BucketRow", ("session_id", "room_id", *BUCKET_FIELDS))
+
+
+def archive_projection(fields, available) -> str:
+    return ", ".join(f"`{name}`" if name in available else f"NULL AS {name}" for name in fields)
 
 
 @dataclass

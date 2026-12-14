@@ -1,6 +1,6 @@
 # VR斗虫自搭版
 
-当前正式版本：**1.2.2**。版本号在 `main.py` 的 `__version__` 中维护；项目元数据和锁文件同步更新，CI 检查版本一致性。
+当前正式版本：**1.2.3**。版本号在 `main.py` 的 `__version__` 中维护；项目元数据和锁文件同步更新，CI 检查版本一致性。
 
 VR/PSP/VUP 直播礼物、上舰、SC、场次、弹幕及访客进房统计服务。使用内置 blivedm 采集，FastAPI 提供查询接口，MySQL 保存业务数据，Redis 保存指标与 API 缓存。月度归档在月切时执行，跨月场次确认结束后补归档。
 
@@ -14,7 +14,7 @@ VR/PSP/VUP 直播礼物、上舰、SC、场次、弹幕及访客进房统计服�
 | [直播 WebSocket 协议参考](./docs/API.live_websocket.md) | 包头、认证、CMD、JSON/protobuf 字段；包含历史抓包资料 |
 | [当前解析说明](./docs/parsing.md) | 当前真正处理的事件、金额归一化、互动与违规事件规则 |
 | [运行与数据约定](./docs/runtime.md) | 连接启动、跨月归档、有效时长、Redis 缓存、访客进房 |
-| [准备工作与开发检查](./docs/development-checks.md) | 环境安装、数据库与配置、启动命令、本地与 CI 检查 |
+| [准备工作与开发检查](./docs/development-checks.md) | 环境安装、数据库与配置、启动命令、[可选的 Redis 和 MySQL 内存优化](./docs/development-checks.md#可选的服务内存优化)、本地与 CI 检查 |
 | [开发规范](./docs/development.md) | 模块归属、单进程边界、修改流程、环境与测试 |
 | [blivedm 维护规范](./docs/blivedm.md) | 内置版本、自定义改动边界、后续独立分支维护流程 |
 | [数据许可说明](./LICENSE-DATA.md) | 三个官方 host 的数据集范围、CC BY-NC-SA 4.0 与署名方式 |

@@ -24,7 +24,7 @@ from conftest import mock_memory_usage
 from app import api_app, config, gift, room_config, runtime_state, whale_metrics
 from app.api_cache import ApiCache, invalidate_history
 from app.api_cache_http import CacheMiddleware, accepts_gzip, client_ip
-from app.api_cache_payloads import PayloadBuilder, year_summaries
+from app.api_cache_payloads import PayloadBuilder, prepare_history_details, year_summaries
 from app.api_cache_source import (
     BASE_TABLES,
     MONTH_TABLES,
@@ -42,7 +42,7 @@ from app.api_cache_store import (
     encode,
 )
 from app.database import ApiBudgetConnection
-from app.repositories.tables import month_str
+from app.repositories.tables import BucketRow, month_str
 
 
 ANNUAL_OMITTED_FIELDS = {"danmaku", "whale_dependency", "danmaku_user_count", "danmaku_dependency"}
@@ -73,6 +73,10 @@ def snapshot(store, month=None):
         {table: [] for table in MONTH_TABLES},
         {month_str(), "190001"},
     )
+
+
+def bucket_row(**kwargs):
+    return BucketRow(*(kwargs.get(field) for field in BucketRow._fields))
 
 
 def prepare(store, value=None):
@@ -564,10 +568,8 @@ def test_cached_live_sessions_include_15m_stats_only_when_requested(store, monke
         {"id": 1, "room_id": rid, "start_time": datetime.datetime(1900, 1, 1), "end_time": None},
     ]
     value.tables["live_session_15m_stats"] = [
-        {
-            "session_id": 1, "room_id": rid, "bucket_index": 0,
-            "danmaku_count": 42, "emoticon_danmaku_count": 4, "danmaku_user_count": 17,
-        },
+        bucket_row(session_id=1, room_id=rid, bucket_index=0,
+                   danmaku_count=42, emoticon_danmaku_count=4, danmaku_user_count=17),
     ]
     prepare(store, value)
     params = {"room_id": rid, "month": value.month}
@@ -911,6 +913,71 @@ def test_unchanged_sc_payload_is_reused(store, monkeypatch):
     assert first[f"/gift/sc:{rid}"] is second[f"/gift/sc:{rid}"]
 
 
+def test_reconciled_sc_releases_old_rows_on_cache_hit_and_room_removal(store):
+    class Row(dict):
+        pass
+
+    builder = PayloadBuilder()
+    value = snapshot(store)
+    rid = 987654321
+    rows = value.tables["super_chat_log"]
+    rows.append(Row(id=1, room_id=rid, send_time=datetime.datetime(2020, 1, 1),
+                    uname="test", uid=10, price=30, message="original"))
+    old = weakref.ref(rows[0])
+    field = f"/gift/sc:{rid}"
+    first = builder.build(value)[field]
+    rows[0] = Row(rows[0])
+    assert builder.build(value)[field] is first
+    assert old() is None
+
+    rows[0] = Row(rows[0], message="corrected")
+    corrected = builder.build(value)[field]
+    assert json.loads(gzip.decompress(corrected))["list"][0]["message"] == "corrected"
+    last = weakref.ref(rows[0])
+    rows.clear()
+    assert field not in builder.build(value)
+    assert last() is None and rid not in builder.sc_bodies
+
+
+def test_streamed_history_matches_materialized_reports_and_releases_rooms(store):
+    class Row(dict):
+        pass
+
+    source = snapshot(store, "190001")
+    tables = source.tables
+    stamp = datetime.datetime(1900, 1, 1)
+    tables["live_session"] = [
+        dict(room_id=rid, id=rid, start_time=stamp, end_time=stamp, title=str(rid))
+        for rid in (1, 2, 3)
+    ]
+    tables["live_session_15m_stats"] = [
+        bucket_row(room_id=rid, session_id=rid, bucket_index=i, gift=rid + i)
+        for rid in (1, 2, 4) for i in (1, 0)
+    ]
+    tables["super_chat_log"] = [
+        dict(room_id=rid, id=1, send_time=stamp, uid=2, uname="u", price=30, message=message)
+        for rid in (1, 2, 5) for message in ("archive", "late")
+    ]
+    expected = PayloadBuilder().build(source)
+    buckets = tables.pop("live_session_15m_stats")
+    sc = tables.pop("super_chat_log")
+    refs = []
+
+    def chat_stream():
+        for chat in sc:
+            if chat["room_id"] == 5:
+                assert all(ref() is None for ref in refs[:2])
+            row = Row(chat)
+            refs.append(weakref.ref(row))
+            yield row
+
+    source.details = prepare_history_details("190001", tables["live_session"], iter(buckets), chat_stream())
+    actual = PayloadBuilder().build(source)
+    assert all(ref() is None for ref in refs)
+    assert actual == expected
+    assert {1, 2, 4, 5} == set(source.details)
+
+
 def test_published_hot_detail_rows_can_be_released(store, monkeypatch):
     class Rows(list):
         pass
@@ -986,22 +1053,15 @@ def test_invalid_month_never_becomes_a_sql_identifier(store):
         reader.read_table("super_chat_log", "bad`month")
 
 
-@pytest.mark.parametrize("prefix, keys", [
-    ("live_session", ("id",)),
-    ("live_session_15m_stats", ("session_id", "bucket_index")),
-])
 @pytest.mark.parametrize("archive_state", ["absent", "empty", "populated"])
 def test_historical_sessions_merge_hot_rows_even_with_existing_archive(
-    store, monkeypatch, prefix, keys, archive_state
+    store, monkeypatch, archive_state
 ):
     reader = SnapshotReader(store, threading.Event())
-    archive = f"{prefix}_190001"
-    hot = {keys[0]: 2, "month": "190001", "gift": 9, "normal_danmaku_count": 7}
-    old = {keys[0]: 1, "month": "190001", "gift": 3}
-    duplicate = {keys[0]: 2, "month": "190001", "gift": 1}
-    if len(keys) == 2:
-        for row in (hot, old, duplicate):
-            row["bucket_index"] = 0
+    archive = "live_session_190001"
+    hot = {"id": 2, "month": "190001", "gift": 9, "normal_danmaku_count": 7}
+    old = {"id": 1, "month": "190001", "gift": 3}
+    duplicate = {"id": 2, "month": "190001", "gift": 1}
     calls = []
 
     def query(sql, params=None):
@@ -1011,33 +1071,56 @@ def test_historical_sessions_merge_hot_rows_even_with_existing_archive(
             return [] if archive_state == "absent" else [{"TABLE_NAME": archive}]
         if f"`{archive}`" in sql:
             return [old, duplicate] if archive_state == "populated" else []
-        assert sql == f"SELECT * FROM `{prefix}` WHERE month=%s"
+        assert sql == "SELECT * FROM `live_session` WHERE month=%s"
         return [hot]
 
     monkeypatch.setattr(reader, "query", query)
-    # Stale discovery must neither hide new archives nor force reads of deleted ones.
     reader.metadata = {archive} if archive_state == "absent" else set()
-    rows = reader.read_table(prefix, "190001")
-    by_id = {row[keys[0]]: row for row in rows}
+    rows = reader.read_table("live_session", "190001")
+    by_id = {row["id"]: row for row in rows}
     assert set(by_id) == ({1, 2} if archive_state == "populated" else {2})
     assert by_id[2]["gift"] == 9 and by_id[2]["normal_danmaku_count"] == 7
     if archive_state == "populated":
         assert by_id[1].get("normal_danmaku_count") is None
-    assert calls[0] == f"SELECT * FROM `{prefix}` WHERE month=%s"
+    assert calls[0] == "SELECT * FROM `live_session` WHERE month=%s"
     assert (archive in reader.metadata) == (archive_state != "absent")
 
 
-def test_historical_bucket_dedup_keeps_distinct_indexes_for_same_session(store, monkeypatch):
+@pytest.mark.parametrize("archive_state", ["absent", "empty", "populated"])
+def test_historical_bucket_projection_handles_legacy_archive_and_hot_corrections(
+    store, monkeypatch, archive_state
+):
     reader = SnapshotReader(store, threading.Event())
+    archive = "live_session_15m_stats_190001"
+    reader.metadata = {archive} if archive_state == "absent" else set()
 
-    def query(sql, _params=None):
-        if "information_schema" in sql:
-            return [{"TABLE_NAME": "live_session_15m_stats_190001"}]
-        return [{"session_id": 1, "bucket_index": 1 if "_190001`" in sql else 0}]
+    def query(sql, params):
+        assert "information_schema.COLUMNS" in sql and params[-1] == archive
+        return [] if archive_state == "absent" else [
+            {"COLUMN_NAME": name} for name in BucketRow._fields if name != "normal_danmaku_count"
+        ]
+
+    def stream(sql, params, cursor_type):
+        assert cursor_type is pymysql.cursors.SSCursor
+        assert sql.endswith("ORDER BY room_id")
+        if archive_state == "absent":
+            assert "UNION" not in sql and params == ("190001",)
+        else:
+            assert f"FROM `{archive}`" in sql and params == ("190001",) * 3
+            assert "NULL AS normal_danmaku_count" in sql
+            assert "NOT EXISTS" in sql and "h.session_id=a.session_id AND h.bucket_index=a.bucket_index" in sql
+        yield tuple(bucket_row(room_id=1, session_id=1, bucket_index=0, normal_danmaku_count=7))
+        if archive_state == "populated":
+            yield tuple(bucket_row(room_id=1, session_id=1, bucket_index=1))
 
     monkeypatch.setattr(reader, "query", query)
-    rows = reader.read_table("live_session_15m_stats", "190001")
-    assert {(row["session_id"], row["bucket_index"]) for row in rows} == {(1, 0), (1, 1)}
+    monkeypatch.setattr(reader, "stream", stream)
+    rows = list(reader.buckets("190001", by_room=True))
+    assert (archive in reader.metadata) == (archive_state != "absent")
+    assert rows[0].normal_danmaku_count == 7
+    assert [(row.session_id, row.bucket_index) for row in rows] == (
+        [(1, 0), (1, 1)] if archive_state == "populated" else [(1, 0)]
+    )
 
 
 @pytest.mark.parametrize("prefix", ["live_session", "live_session_15m_stats"])
@@ -1045,8 +1128,13 @@ def test_current_session_reads_remain_one_hot_query_and_reject_invalid_months(st
     reader = SnapshotReader(store, threading.Event())
     calls = []
     monkeypatch.setattr(reader, "query", lambda sql, params: calls.append((sql, params)) or [])
+    monkeypatch.setattr(reader, "stream", lambda sql, params, cursor: calls.append((sql, params)) or [])
     assert reader.read_table(prefix, month_str()) == []
-    assert calls == [(f"SELECT * FROM `{prefix}` WHERE month=%s", (month_str(),))]
+    columns = "*" if prefix == "live_session" else ", ".join(BucketRow._fields)
+    assert calls == [(f"SELECT {columns} FROM `{prefix}` WHERE month=%s", (month_str(),))]
+    if prefix == "live_session_15m_stats":
+        assert "concurrency_area_ms" not in columns and "concurrency_total" not in columns
+        assert BucketRow._fields[2:] == api_app._BUCKET_FIELDS
     with pytest.raises(ValueError):
         reader.read_table(prefix, "190001`bad")
     assert len(calls) == 1
@@ -1078,6 +1166,7 @@ def test_history_restarts_whole_snapshot_for_archive_ddl_but_bounds_retries(
     reader.base["room_info"] = []
     monkeypatch.setattr(reader, "_monthly_base", lambda _: {table: [] for table in BASE_TABLES[1:]})
     monkeypatch.setattr(reader, "query", lambda *_args: [])
+    monkeypatch.setattr(reader, "stream", lambda *_args: iter(()))
     monkeypatch.setattr(store, "clock", clock)
 
     def read_table(prefix, _month):
@@ -1097,6 +1186,35 @@ def test_history_restarts_whole_snapshot_for_archive_ddl_but_bounds_retries(
     assert len(connections) == len(stamps) == attempts
     assert reads.count("room_live_stats") == reads.count("attention") == attempts
     assert len(closed) == min(failures, attempts)
+
+
+def test_archive_ddl_during_detail_stream_discards_already_encoded_rooms(store, monkeypatch):
+    attempts = []
+
+    def connect(*_args):
+        attempts.append(len(attempts) + 1)
+        return SimpleNamespace(close=lambda: None, commit=lambda: None)
+
+    reader = SnapshotReader(store, threading.Event(), connect)
+    monkeypatch.setattr(reader, "query", lambda *_: [])
+
+    def stream(sql, _params, _cursor_type):
+        if "super_chat_log" not in sql:
+            assert sql.endswith("ORDER BY room_id")
+            return
+        assert sql.endswith("ORDER BY room_id, send_time, id")
+        stamp = datetime.datetime(1900, 1, 1)
+        for rid in (1, 2) if len(attempts) == 1 else (3,):
+            yield dict(room_id=rid, id=rid, send_time=stamp, uid=2, uname="u", price=30, message="ok")
+        if len(attempts) == 1:
+            raise pymysql.OperationalError(1412, "archive changed after first room")
+
+    monkeypatch.setattr(reader, "stream", stream)
+    result = reader.history("190001")
+    assert attempts == [1, 2]
+    assert set(result.details) == {3}
+    body = json.loads(gzip.decompress(result.details[3]["/gift/sc"]))
+    assert body["room_id"] == 3 and body["list"][0]["message"] == "ok"
 
 
 def test_management_sql_scope_does_not_budget_collector_or_retained_child_context(

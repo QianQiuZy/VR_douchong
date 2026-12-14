@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import pickle
 from collections import defaultdict
+from collections.abc import Iterable
 from decimal import Decimal
 from functools import cache
+from itertools import groupby
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from . import danmaku_metrics, room_config, runtime_state
 from .metrics_runtime import active_concurrency, live_concurrency_fields
@@ -17,10 +20,13 @@ from .api_cache_http import (
     LIVE_SESSIONS_PATH,
     LIVE_SESSIONS_WITH_STATS_CACHE_PATH,
 )
-from .api_cache_source import Snapshot
 from .api_cache_store import encode
-from .repositories.tables import month_str
+from .repositories.tables import BucketRow, month_str
 from .whale_metrics import whale_dependency_payload
+
+
+if TYPE_CHECKING:
+    from .api_cache_source import Snapshot
 
 
 def daily_aggregates(rows: list[dict]) -> dict[int, tuple[int, int, int]]:
@@ -187,6 +193,108 @@ def year_summaries(year: str, base: dict, inputs: dict, *, empty: bool = False) 
     return out
 
 
+def _sc_payload(rid, month, sc):
+    from . import api_app
+
+    logs = [
+        {
+            key: api_app._format_optional_timestamp(row[key])
+            if key == "send_time"
+            else row[key]
+            for key in ("send_time", "uname", "uid", "price", "message")
+        }
+        for row in sc
+    ]
+    return {"room_id": rid, "month": month, "list": logs}
+
+
+def _session_payloads(rid, month, rows, buckets, lookup):
+    from . import api_app
+
+    sessions = []
+    sessions_with_stats = []
+    for row in sorted(
+        rows,
+        key=lambda row: (row["start_time"], row["id"]),
+    ):
+        value = {
+            key: row.get(key)
+            for key in (
+                "title",
+                "gift",
+                "guard",
+                "super_chat",
+                "blind_box_count",
+                "start_guard_1",
+                "start_guard_2",
+                "start_guard_3",
+                "start_fans_count",
+                "start_attention",
+                "end_guard_1",
+                "end_guard_2",
+                "end_guard_3",
+                "end_fans_count",
+                "end_attention",
+                "avg_concurrency",
+                "max_concurrency",
+            )
+        }
+        value.update(
+            start_time=api_app._format_optional_timestamp(row["start_time"]),
+            end_time=api_app._format_optional_timestamp(row["end_time"]),
+            payer_count=row.get("payer_count") or 0,
+            danmaku=danmaku_metrics.session_report(SimpleNamespace(**row)),
+            blind_box_profit=api_app._profit_display(
+                row.get("blind_box_profit")
+            ),
+            **live_concurrency_fields(rid, row["id"], row["end_time"], value["avg_concurrency"],
+                                      value["max_concurrency"], lookup=lookup),
+        )
+        sessions.append(value)
+        sessions_with_stats.append({
+            **value,
+            "stats_15m": [
+                api_app._format_15m_stats(bucket[2:])
+                for bucket in sorted(
+                    buckets.get(int(row["id"]), []),
+                    key=lambda b: b.bucket_index,
+                )
+            ],
+        })
+    return {
+        path: {"room_id": rid, "month": month, "sessions": items}
+        for path, items in (
+            (LIVE_SESSIONS_PATH, sessions),
+            (LIVE_SESSIONS_WITH_STATS_CACHE_PATH, sessions_with_stats),
+        )
+    }
+
+
+def _history_session_bodies(rid, month, sessions, rows, lookup):
+    # Keep the bucket index and both uncompressed variants local to one room.
+    by_session = defaultdict(list)
+    for bucket in rows:
+        by_session[bucket.session_id].append(bucket)
+    payloads = _session_payloads(rid, month, sessions, by_session, lookup)
+    return {path: encode(payload) for path, payload in payloads.items()}
+
+
+def prepare_history_details(
+    month: str, sessions: list[dict], buckets: Iterable[BucketRow], super_chats: Iterable[dict]
+) -> dict[int, dict[str, bytes]]:
+    """Consume each ordered server-side cursor fully before opening the next one."""
+    details = {}
+    by_room = defaultdict(list)
+    for row in sessions:
+        by_room[int(row["room_id"])].append(row)
+    lookup = cache(active_concurrency)
+    for rid, rows in groupby(buckets, key=lambda row: row.room_id):
+        details[rid] = _history_session_bodies(rid, month, by_room[rid], rows, lookup)
+    for rid, rows in groupby(super_chats, key=lambda row: int(row["room_id"])):
+        details.setdefault(rid, {})["/gift/sc"] = encode(_sc_payload(rid, month, rows))
+    return details
+
+
 class PayloadBuilder:
     def __init__(self):
         self.previous_sc: dict[int, list[dict]] = {}
@@ -268,10 +376,10 @@ class PayloadBuilder:
             self.payload_bodies.clear()
             self.current_month = month
         groups: dict[str, dict[int, list[dict]]] = {}
-        rooms = set(room_config.get_room_ids())
+        rooms = set(room_config.get_room_ids()) | snapshot.details.keys()
         for table, rows in snapshot.tables.items():
-            if table == "room_entry_log":
-                continue  # Entry-only rooms must not change existing report domains.
+            if table in {"room_entry_log", "live_session_15m_stats"}:
+                continue  # Entries have their own domain. Buckets need only the session index.
             grouped = defaultdict(list)
             for row in rows:
                 grouped[int(row["room_id"])].append(row)
@@ -279,9 +387,13 @@ class PayloadBuilder:
             rooms.update(grouped)
         for rows in snapshot.base.values():
             rooms.update(int(row["room_id"]) for row in rows)
-        buckets = defaultdict(list)
-        for row in snapshot.tables["live_session_15m_stats"]:
-            buckets[int(row["session_id"])].append(row)
+        buckets: dict[int, list[BucketRow]] = defaultdict(list)
+        for bucket in snapshot.tables.get("live_session_15m_stats", []):
+            rooms.add(bucket.room_id)
+            buckets[bucket.session_id].append(bucket)
+        if current:
+            for rid in self.previous_sc.keys() - rooms:
+                del self.previous_sc[rid], self.sc_bodies[rid]
         for rid in sorted(rooms):
             values[f"_room:{rid}"] = b"1"
             daily_metrics = {
@@ -317,85 +429,33 @@ class PayloadBuilder:
                 {"room_id": rid, "month": month, "attention": daily},
                 current,
             )
-            sc = sorted(
-                groups["super_chat_log"].get(rid, []),
-                key=lambda row: (row["send_time"], row["id"]),
-            )
-            if current and rid in self.sc_bodies and self.previous_sc.get(rid) == sc:
-                body = self.sc_bodies[rid]
+            prepared = snapshot.details.get(rid, {})
+            if "/gift/sc" in prepared:
+                body = prepared["/gift/sc"]
             else:
-                logs = [
-                    {
-                        key: api_app._format_optional_timestamp(row[key])
-                        if key == "send_time"
-                        else row[key]
-                        for key in ("send_time", "uname", "uid", "price", "message")
-                    }
-                    for row in sc
-                ]
-                body = encode({"room_id": rid, "month": month, "list": logs})
+                sc = sorted(
+                    groups.get("super_chat_log", {}).get(rid, []),
+                    key=lambda row: (row["send_time"], row["id"]),
+                )
+                if current and self.previous_sc.get(rid) == sc:
+                    body = self.sc_bodies[rid]
+                else:
+                    body = encode(_sc_payload(rid, month, sc))
                 if current:
+                    # Always follow the reader's latest rows, even when equal
+                    # values allow us to reuse the previous compressed body.
                     self.previous_sc[rid] = sc
                     self.sc_bodies[rid] = body
             values[f"/gift/sc:{rid}"] = body
-            sessions = []
-            sessions_with_stats = []
-            for row in sorted(
-                groups["live_session"].get(rid, []),
-                key=lambda row: (row["start_time"], row["id"]),
-            ):
-                value = {
-                    key: row.get(key)
-                    for key in (
-                        "title",
-                        "gift",
-                        "guard",
-                        "super_chat",
-                        "blind_box_count",
-                        "start_guard_1",
-                        "start_guard_2",
-                        "start_guard_3",
-                        "start_fans_count",
-                        "start_attention",
-                        "end_guard_1",
-                        "end_guard_2",
-                        "end_guard_3",
-                        "end_fans_count",
-                        "end_attention",
-                        "avg_concurrency",
-                        "max_concurrency",
-                    )
-                }
-                value.update(
-                    start_time=api_app._format_optional_timestamp(row["start_time"]),
-                    end_time=api_app._format_optional_timestamp(row["end_time"]),
-                    payer_count=row.get("payer_count") or 0,
-                    danmaku=danmaku_metrics.session_report(SimpleNamespace(**row)),
-                    blind_box_profit=api_app._profit_display(
-                        row.get("blind_box_profit")
-                    ),
-                    **live_concurrency_fields(rid, row["id"], row["end_time"], value["avg_concurrency"],
-                                              value["max_concurrency"], lookup=lookup),
-                )
-                sessions.append(value)
-                sessions_with_stats.append({
-                    **value,
-                    "stats_15m": [
-                        api_app._format_15m_stats(bucket)
-                        for bucket in sorted(
-                            buckets.get(int(row["id"]), []),
-                            key=lambda b: b["bucket_index"],
-                        )
-                    ],
-                })
-            for path, rows in (
-                (LIVE_SESSIONS_PATH, sessions),
-                (LIVE_SESSIONS_WITH_STATS_CACHE_PATH, sessions_with_stats),
-            ):
-                field = f"{path}:{rid}"
-                values[field] = self.body(
-                    field, {"room_id": rid, "month": month, "sessions": rows}, current
-                )
+            if LIVE_SESSIONS_PATH in prepared:
+                for path in (LIVE_SESSIONS_PATH, LIVE_SESSIONS_WITH_STATS_CACHE_PATH):
+                    values[f"{path}:{rid}"] = prepared[path]
+            else:
+                for path, payload in _session_payloads(
+                    rid, month, groups["live_session"].get(rid, []), buckets, lookup
+                ).items():
+                    field = f"{path}:{rid}"
+                    values[field] = self.body(field, payload, current)
         values["_empty:/gift/by_month"] = encode(
             summaries(month, snapshot.base, {}, set(), empty=True)
         )

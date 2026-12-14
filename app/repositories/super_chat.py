@@ -22,14 +22,15 @@ SC_SAME_ROW = (
 )
 
 
-def sc_history_select(month: str, predicate: str) -> str:
+def sc_history_select(month: str, predicate: str, *, by_room: bool = False) -> str:
     """Both sources for a validated month. Only an exact cross-table copy is redundant."""
     archive = sc_log_table_name(month)
+    order = "room_id, " if by_room else ""
     return (
         f"SELECT {SC_COLUMNS}, 0 AS sc_source FROM `{archive}` WHERE {predicate} "
         f"UNION ALL SELECT {SC_COLUMNS}, 1 AS sc_source FROM super_chat_log h WHERE {predicate} "
         f"AND NOT EXISTS (SELECT 1 FROM `{archive}` a WHERE {SC_SAME_ROW}) "
-        "ORDER BY send_time, id, sc_source"
+        f"ORDER BY {order}send_time, id, sc_source"
     )
 
 

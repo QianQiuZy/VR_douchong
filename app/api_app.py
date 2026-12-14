@@ -82,7 +82,9 @@ from .models import (
 )
 from .repositories.super_chat import sc_history_select
 from .repositories.tables import (
+    BUCKET_FIELDS as _BUCKET_FIELDS,
     ReportTableMetadata,
+    archive_projection as _archive_projection,
     attention_table_name,
     is_current_month,
     live_session_15m_stats_table_name,
@@ -714,19 +716,6 @@ def _daily_metrics_for_room(
         }
         for row in rows
     }
-
-
-_BUCKET_FIELDS = (
-    "bucket_index", "start_time", "end_time", "gift", "guard", "super_chat",
-    "blind_box_count", "blind_box_profit", "danmaku_count", "captain_danmaku_count",
-    "admiral_danmaku_count", "governor_danmaku_count", "normal_danmaku_count",
-    "avg_concurrency", "max_concurrency", "sample_count", "payer_count", "danmaku_user_count",
-    "emoticon_danmaku_count",
-)
-
-
-def _archive_projection(fields, available) -> str:
-    return ", ".join(f"`{name}`" if name in available else f"NULL AS {name}" for name in fields)
 
 
 def _format_15m_stats(row: Any) -> dict[str, Any]:

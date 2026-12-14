@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import re
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -12,9 +13,17 @@ import pymysql
 from pymysql.constants import COMMAND
 
 from . import config
+from .api_cache_payloads import prepare_history_details
 from .api_cache_store import CacheStore
-from .repositories.super_chat import sc_history_select
-from .repositories.tables import month_range, month_str, normalize_month_code, sc_log_table_name
+from .repositories.super_chat import SC_COLUMNS, sc_history_select
+from .repositories.tables import (
+    BucketRow,
+    archive_projection,
+    month_range,
+    month_str,
+    normalize_month_code,
+    sc_log_table_name,
+)
 from .runtime_state import SHANGHAI
 
 BASE_TABLES = ("room_info", "room_stats_monthly", "room_blind_box_monthly")
@@ -63,10 +72,12 @@ class Snapshot:
     month: str
     stamp: float
     base: dict[str, list[dict]]
-    tables: dict[str, list[dict]]
+    tables: dict[str, list[dict] | list[BucketRow]]
     months: set[str] = field(default_factory=set)
     recent_entries: list[dict] = field(default_factory=list)
     changed_months: set[str] = field(default_factory=set)
+    # Large historical details are already encoded, keyed by room and report path.
+    details: dict[int, dict[str, bytes]] = field(default_factory=dict)
 
 
 class SnapshotReader:
@@ -89,6 +100,12 @@ class SnapshotReader:
         with self.connection.cursor() as cursor:
             cursor.execute(sql, params)
             return list(cursor.fetchall())
+
+    def stream(self, sql: str, params: tuple, cursor_type) -> Iterator:
+        # A buffered DictCursor keeps both the full tuple result and all row dicts.
+        with self.connection.cursor(cursor_type) as cursor:
+            cursor.execute(sql, params)
+            yield from cursor
 
     @contextmanager
     def transaction(self):
@@ -158,35 +175,50 @@ class SnapshotReader:
         new = {month: tuple(sorted(values)) for month, values in revs.items()}
         return new
 
-    def read_table(self, prefix: str, month: str) -> list[dict]:
+    def read_table(self, prefix: str, month: str) -> list[dict] | list[BucketRow]:
         if prefix == "room_entry_log":
             start, end = month_range(month)
             return self.read_entries(start, end)
-        if prefix in {"live_session", "live_session_15m_stats"}:
-            return self.read_sessions(prefix, month)
-        historical = month != month_str()
-        if prefix == "super_chat_log" and historical:
-            if normalize_month_code(month) != month:
-                raise ValueError("invalid SC month")
-            if self.has_archive(sc_log_table_name(month)):
-                start, end = month_range(month)
-                return self.query(
-                    sc_history_select(month, "send_time >= %s AND send_time < %s"),
-                    (start, end, start, end),
-                )
+        if prefix == "live_session":
+            return self.read_sessions(month)
+        if prefix == "live_session_15m_stats":
+            return list(self.buckets(month))
+        if prefix == "super_chat_log":
+            return list(self.super_chats(month))
         table = (
             f"{prefix}_{month}"
-            if historical and f"{prefix}_{month}" in self.metadata
+            if month != month_str() and f"{prefix}_{month}" in self.metadata
             else prefix
         )
         if not TABLE_PATTERN.fullmatch(table):
             raise ValueError("invalid cache table")
         start, end = month_range(month)
-        name = "send_time" if prefix == "super_chat_log" else "date"
         return self.query(
-            f"SELECT * FROM `{table}` WHERE `{name}` >= %s AND `{name}` < %s",
+            f"SELECT * FROM `{table}` WHERE `date` >= %s AND `date` < %s",
             (start, end),
         )
+
+    def super_chats(
+        self, month: str, *, rooms: set[int] | None = None, by_room: bool = False
+    ) -> Iterator[dict]:
+        if normalize_month_code(month) != month:
+            raise ValueError("invalid SC month")
+        start, end = month_range(month)
+        predicate = "send_time >= %s AND send_time < %s"
+        params = (start, end)
+        if rooms is not None:
+            if not rooms:
+                return
+            predicate += f" AND room_id IN ({','.join(['%s'] * len(rooms))})"
+            params = (*params, *sorted(rooms))
+        if month != month_str() and self.has_archive(sc_log_table_name(month)):
+            sql = sc_history_select(month, predicate, by_room=by_room)
+            params = params * 2
+        else:
+            sql = f"SELECT {SC_COLUMNS} FROM super_chat_log WHERE {predicate}"
+            if by_room:
+                sql += " ORDER BY room_id, send_time, id"
+        yield from self.stream(sql, params, pymysql.cursors.SSDictCursor)
 
     def has_archive(self, archive: str) -> bool:
         found = self.query(
@@ -200,31 +232,55 @@ class SnapshotReader:
         self.metadata.add(archive)
         return True
 
-    def read_sessions(self, prefix: str, month: str) -> list[dict]:
-        """Include unarchived cross-month sessions and late bucket writes."""
-        keys = {
-            "live_session": ("id",),
-            "live_session_15m_stats": ("session_id", "bucket_index"),
-        }
-        if prefix not in keys or normalize_month_code(month) != month:
-            raise ValueError("invalid cache session table")
-        hot = self.query(f"SELECT * FROM `{prefix}` WHERE month=%s", (month,))
+    def read_sessions(self, month: str) -> list[dict]:
+        """Include unarchived cross-month sessions and late writes."""
+        if normalize_month_code(month) != month:
+            raise ValueError("invalid cache session month")
+        hot = self.query("SELECT * FROM `live_session` WHERE month=%s", (month,))
         if month == month_str():
             return hot
-        archive = f"{prefix}_{month}"
-        # Read hot rows before discovering archives. If a copy/delete commits
-        # concurrently, this transaction retains its pre-copy rows in the hot
-        # snapshot. Fresh metadata also covers archives absent from discovery.
+        archive = f"live_session_{month}"
+        # The read view retains pre-copy hot rows if archiving commits concurrently.
         if not self.has_archive(archive):
             return hot
         archived = self.query(f"SELECT * FROM `{archive}` WHERE month=%s", (month,))
-        # Separate SELECTs tolerate different column sets in older archives.
-        # A hot replay/correction takes precedence over its archived copy.
-        merged = {tuple(row[key] for key in keys[prefix]): row for row in archived}
+        merged = {row["id"]: row for row in archived}
         for row in hot:
-            identity = tuple(row[key] for key in keys[prefix])
-            merged[identity] = {**merged.get(identity, {}), **row}
+            merged[row["id"]] = {**merged.get(row["id"], {}), **row}
         return list(merged.values())
+
+    def buckets(self, month: str, *, by_room: bool = False) -> Iterator[BucketRow]:
+        if normalize_month_code(month) != month:
+            raise ValueError("invalid cache bucket month")
+        columns = ", ".join(BucketRow._fields)
+        sql = f"SELECT {columns} FROM `live_session_15m_stats` WHERE month=%s"
+        params = (month,)
+        if month != month_str():
+            # The parent read has established the consistent snapshot. Discover
+            # legacy columns now, even when the archive was created after discover().
+            archive = f"live_session_15m_stats_{month}"
+            available = {row["COLUMN_NAME"] for row in self.query(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s",
+                (config.DB_CONFIG["db"], archive),
+            )}
+            if available:
+                self.metadata.add(archive)
+                projection = archive_projection(BucketRow._fields, available)
+                # Exclude only matching keys. A late hot correction wins, and a
+                # different bucket of the same session still comes from the archive.
+                sql += (
+                    f" UNION ALL SELECT {projection} FROM `{archive}` a WHERE a.month=%s "
+                    "AND NOT EXISTS (SELECT 1 FROM live_session_15m_stats h "
+                    "WHERE h.session_id=a.session_id AND h.bucket_index=a.bucket_index AND h.month=%s)"
+                )
+                params = (month, month, month)
+            else:
+                self.metadata.discard(archive)
+        if by_room:
+            sql += " ORDER BY room_id"
+        for row in self.stream(sql, params, pymysql.cursors.SSCursor):
+            yield BucketRow._make(row)
 
     def read_entries(self, start, end) -> list[dict]:
         """Merge hot and archived rows in the same read snapshot, including late writes."""
@@ -312,17 +368,19 @@ class SnapshotReader:
                 for rid in old_counts.keys() | new_counts.keys()
                 if old_counts.get(rid) != new_counts.get(rid)
             }
-            if self.current_month != month or discover:
-                sc_rows = self.read_table("super_chat_log", month)
-            elif changed_rooms:
-                placeholders = ",".join(["%s"] * len(changed_rooms))
-                sc_rows = self.query(
-                    "SELECT * FROM super_chat_log WHERE send_time >= %s AND send_time < %s "
-                    f"AND room_id IN ({placeholders})",
-                    (start, end, *sorted(changed_rooms)),
-                )
-            else:
-                sc_rows = []
+            full = self.current_month != month or discover
+            new_sc = old_sc
+            if full or changed_rooms:
+                new_sc = {} if full else {
+                    sid: row for sid, row in old_sc.items() if int(row["room_id"]) not in changed_rooms
+                }
+                for row in self.super_chats(month, rooms=None if full else changed_rooms):
+                    # Recalibration still checks every field. Reuse the row and
+                    # its integer key immediately, before buffering a second set.
+                    previous = old_sc.get(row["id"])
+                    if previous == row:
+                        row = previous
+                    new_sc[row["id"]] = row
             snapshot_time = datetime.datetime.fromtimestamp(stamp, SHANGHAI).replace(tzinfo=None)
             recent_start = snapshot_time - datetime.timedelta(hours=1)
             month_start = datetime.datetime.combine(start, datetime.time.min)
@@ -330,16 +388,7 @@ class SnapshotReader:
             tables["room_entry_log"] = [row for row in entry_rows if row["event_time"] >= month_start]
             recent_entries = [row for row in entry_rows if recent_start <= row["event_time"] < snapshot_time]
         self.base = base
-        self.sc = (
-            {}
-            if discover
-            else {
-                sid: row
-                for sid, row in old_sc.items()
-                if int(row["room_id"]) not in changed_rooms
-            }
-        )
-        self.sc.update({int(row["id"]): row for row in sc_rows})
+        self.sc = new_sc
         self.sc_revisions = new_counts
         self.current_month = month
         tables["super_chat_log"] = list(self.sc.values())
@@ -353,12 +402,19 @@ class SnapshotReader:
             stamp = self.store.clock()
             try:
                 with self.transaction():
-                    tables = {table: self.read_table(table, month) for table in MONTH_TABLES}
+                    tables = {
+                        table: self.read_table(table, month)
+                        for table in ("room_live_stats", "attention", "live_session", "room_entry_log")
+                    }
                     room_info = self.base.get("room_info")
                     if room_info is None:
                         room_info = self.query("SELECT * FROM room_info")
                     base = {"room_info": room_info, **self._monthly_base(month)}
-                return Snapshot(month, stamp, base, tables, self.known_months())
+                    details = prepare_history_details(
+                        month, tables["live_session"],
+                        self.buckets(month, by_room=True), self.super_chats(month, by_room=True),
+                    )
+                return Snapshot(month, stamp, base, tables, self.known_months(), details=details)
             except pymysql.OperationalError as exc:
                 # MySQL 5.7 rejects an archive created after the read view (1412).
                 # transaction() closed the failed connection. Retry the WHOLE

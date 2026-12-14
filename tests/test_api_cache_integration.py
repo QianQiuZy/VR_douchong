@@ -248,11 +248,14 @@ def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
 
 
 def test_real_incremental_sc_catches_lower_id_late_commit_and_closed_bucket_update(
-    services,
+    services, monkeypatch,
 ):
     store, _engine, Session, start = services
     reader = SnapshotReader(store, threading.Event())
     reader.current(discover=True)
+    original_sc = reader.sc[10]
+    reader.current(discover=True)
+    assert reader.sc[10] is original_sc
     with Session.begin() as session:
         session.add(
             SuperChatLog(
@@ -269,11 +272,23 @@ def test_real_incremental_sc_catches_lower_id_late_commit_and_closed_bucket_upda
         row.end_time = start + datetime.timedelta(hours=1)
     updated = reader.current()
     assert {row["id"] for row in updated.tables["super_chat_log"]} == {5, 10}
+    assert reader.sc[10] is original_sc
     with Session.begin() as session:
         session.get(LiveSession15mStats, (1, 0)).normal_danmaku_count = 42
         session.get(SuperChatLog, 10).message = "corrected without changing count or ID"
+
+    def fail_after_sc(*_args):
+        raise RuntimeError("entry read failed")
+
+    committed = reader.sc_revisions
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "read_entries", fail_after_sc)
+        with pytest.raises(RuntimeError, match="entry read failed"):
+            reader.current()
+    assert reader.sc[10] is original_sc and reader.sc_revisions is committed
     updated = reader.current()
-    assert updated.tables["live_session_15m_stats"][0]["normal_danmaku_count"] == 42
+    assert updated.tables["live_session_15m_stats"][0].normal_danmaku_count == 42
+    assert reader.sc[10] is not original_sc and original_sc["message"] == "test SC"
     assert (
         next(
             row["message"]
@@ -872,7 +887,13 @@ def test_real_session_copy_delete_committing_during_read_has_no_gap_or_duplicate
 
     def query(sql, params=None):
         rows = original(sql, params)
-        if sql == f"SELECT * FROM `{prefix}` WHERE month=%s" and not moved:
+        # For buckets, move the rows after column discovery, before the stream
+        # opens. The parent read has already pinned the consistent read view.
+        at_boundary = (
+            sql == "SELECT * FROM `live_session` WHERE month=%s" if prefix == "live_session"
+            else "information_schema.COLUMNS" in sql and params[-1] == archive
+        )
+        if at_boundary and not moved:
             with engine.begin() as connection:
                 if create_during_read:
                     connection.execute(text(f"CREATE TABLE `{archive}` LIKE `{prefix}`"))
@@ -882,13 +903,19 @@ def test_real_session_copy_delete_committing_during_read_has_no_gap_or_duplicate
         return rows
 
     monkeypatch.setattr(reader, "query", query)
-    rows = reader.history("200101").tables[prefix]
-    identity = "id" if prefix == "live_session" else "session_id"
-    assert len(rows) == 2 and {row[identity] for row in rows} == {11, 12}
+    def check_snapshot():
+        snapshot = reader.history("200101")
+        assert {row["id"] for row in snapshot.tables["live_session"]} == {11, 12}
+        body = snapshot.details[111111][LIVE_SESSIONS_WITH_STATS_CACHE_PATH]
+        sessions = json.loads(gzip.decompress(body))["sessions"]
+        assert [(row["title"], [bucket["gift"] for bucket in row["stats_15m"]]) for row in sessions] == [
+            ("archived", [1]), ("cross-month", [9]),
+        ]
+
+    check_snapshot()
     assert moved == [True]
     # The next snapshot sees the committed rows on the archive side as well.
-    rows = reader.history("200101").tables[prefix]
-    assert len(rows) == 2 and {row[identity] for row in rows} == {11, 12}
+    check_snapshot()
 
 
 def test_real_db2_history_changes_skip_unchanged_months_and_keep_concurrent_write(
