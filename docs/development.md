@@ -23,6 +23,7 @@
 | 15 分钟指标与 Redis 指标 | `app/metrics_runtime.py`、`app/redis_metrics.py`、`app/whale_metrics.py` | 区分统计桶、人数集合和鲸鱼收入去重的作用域 |
 | 月归档 | `app/archive_service.py`、`app/whale_archive.py` | 使用统一候选场次、截止时间和子表先行规则 |
 | FastAPI 路由与查询 | `app/api_app.py` | 公共接口统一放在这里；不要新增平行的 `entry_api.py` |
+| API 请求限流 | `app/api_rate_limit.py` | Redis DB5 按客户端 IP 共享日额度和滚动秒窗口，先于可见性和缓存检查 |
 | 房间对外可见性 | `app/room_visibility.py` | Redis DB2 持久隐藏集合与统一 GET 过滤；不得复用采集房间删除逻辑 |
 | API 缓存协调 | `app/api_cache.py` | 启动、刷新、历史失效通知与指标 |
 | API 缓存读写链路 | `app/api_cache_http.py`、`api_cache_source.py`、`api_cache_payloads.py`、`api_cache_store.py` | 分别负责 HTTP 策略、预算化快照、响应构建、Redis 存储 |
@@ -42,8 +43,8 @@
 1. 协议字段转换放在内置 blivedm；业务过滤、金额统计和数据库写入放在事件业务层。老/V2 事件兼容、整包多条礼物和未知字段的处理见 [parsing.md](./parsing.md)。
 2. 保留秒/毫秒时间戳的归一化和异常时间回退；MySQL DATETIME 与月界限使用上海本地时间。房间 ID 与主播 UID 不可混用。
 3. 不能把单个开播片段的有效性等同于整个合并场次的有效性。生命周期调整必须覆盖重复/晚到事件、旧开播时间、锁定到期、正好 180 秒与超过 180 秒、重启恢复以及跨日/月撤回。
-4. 默认 GET 仅读 Redis DB2，失败返回 503，不增加 MySQL 回源兜底。新增 API 除路由外，还需同步路径识别、参数校验、快照查询、响应构建、空结果模板、缓存读取与限流策略。
-5. 保持 DB0 付费人数集合、DB1 鲸鱼指标、DB2 API 缓存的边界。可信上游身份和本地批次分别由 MySQL 交易凭据和恢复日志管理。Redis 去重集合只负责所属指标。
+4. 默认 GET 通过 DB5 限流后从 Redis DB2 读取报表，失败返回 503，不增加 MySQL 回源兜底。新增 API 除路由外，还需同步路径识别、参数校验、快照查询、响应构建、空结果模板、缓存读取与限流策略。
+5. 保持 DB0 付费人数集合、DB1 鲸鱼指标、DB2 API 缓存、DB3/DB4 弹幕指标、DB5 API 限流的边界。可信上游身份和本地批次分别由 MySQL 交易凭据和恢复日志管理。Redis 去重集合只负责所属指标。
 6. 自动建表/补列不等于旧库类型迁移。涉及表结构变动，应列出主表、月归档表、恢复旧场次与兼容默认值，写明维护窗口和备份要求。
 7. 不用重放历史日志替代精确数据修复；一次性修复与常规采集分开，历史脚本及适用快照见 [history.md](./history.md)。
 
@@ -55,7 +56,7 @@
 
 修改依赖后执行 `uv lock` 并审查 `pyproject.toml` / `uv.lock` 差异。只有明确升级依赖时才使用 `uv lock --upgrade`；部署使用 `uv sync --locked --no-dev`，检查使用 `uv sync --locked --group dev`，防止运行时静默改变锁文件。调整 `[project].dependencies` 时，同步更新根目录 `requirements.txt`。两个文件声明相同的直接运行依赖和兼容范围，CI 会校验一致性。pip 按这些范围和上游包声明的间接依赖解析，uv 部署使用 `uv.lock` 中的精确版本。
 
-项目当前正式版本为 `1.2.1`，在 `main.py` 的 `__version__` 中维护。发布时同步 `pyproject.toml` 的项目版本并执行 `uv lock` 更新锁文件；`scripts/check_project.py` 静态读取版本并检查一致性，不为读取版本而导入或启动采集程序。内置 blivedm 继续独立维护库版本，不随项目发布版本变化。
+项目当前正式版本为 `1.2.4`，在 `main.py` 的 `__version__` 中维护。发布时同步 `pyproject.toml` 的项目版本并执行 `uv lock` 更新锁文件；`scripts/check_project.py` 静态读取版本并检查一致性，不为读取版本而导入或启动采集程序。内置 blivedm 继续独立维护库版本，不随项目发布版本变化。
 
 安装依赖前确认实际解释器。安装、Git 等外网开发命令沿用会话代理配置；未配置时按工作区约定检查 `http://127.0.0.1:10808` 是否可达后，仅为该命令/会话配置。回环与专用本地测试服务直连，不把本机代理写入业务配置。
 

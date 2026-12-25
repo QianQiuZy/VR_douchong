@@ -41,6 +41,7 @@ from app.api_cache_store import (
     db2_url,
     encode,
 )
+from app.api_rate_limit import RateLimitMiddleware
 from app.database import ApiBudgetConnection
 from app.repositories.tables import BucketRow, month_str
 
@@ -455,6 +456,7 @@ def app_client(store, monkeypatch, ip="203.0.113.1"):
     app.router.routes.extend(api_app.app.router.routes)
     app.state.api_cache = SimpleNamespace(store=store)
     app.add_middleware(CacheMiddleware, owner=app)
+    app.add_middleware(RateLimitMiddleware)
     return TestClient(app, client=(ip, 12345))
 
 
@@ -639,25 +641,30 @@ def test_per_ip_limit_is_shared_across_routes_and_clients(store, monkeypatch):
         assert second.get("/gift").status_code == 200
 
 
-def test_window_is_atomic_under_concurrent_admission(store):
+def test_window_is_atomic_under_concurrent_admission(isolated_api_limiter, monkeypatch):
+    monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
     with ThreadPoolExecutor(max_workers=30) as executor:
-        allowed = list(executor.map(lambda _: store.allow_ip("203.0.113.8"), range(60)))
-    assert sum(allowed) == 20
+        delays = list(executor.map(lambda _: isolated_api_limiter.retry_after("203.0.113.8"), range(60)))
+    assert delays.count(0) == 20
+    assert delays.count(1) == 40
 
 
-def test_window_expires_and_rejected_requests_do_not_add_members(store):
+def test_window_expires_and_rejected_requests_do_not_add_members(isolated_api_limiter, monkeypatch):
+    monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
+    limiter = isolated_api_limiter
+    client = limiter.client
     for _ in range(20):
-        assert store.allow_ip("203.0.113.9")
-    key = store.key("ip:203.0.113.9")
-    assert not store.allow_ip("203.0.113.9")
-    assert store.client.zcard(key) == 20
-    seconds, micros = store.client.time()
+        assert limiter.retry_after("203.0.113.9") == 0
+    key = f"{limiter.prefix}:ip:203.0.113.9"
+    assert limiter.retry_after("203.0.113.9") == 1
+    assert client.zcard(key) == 20
+    seconds, micros = client.time()
     now = seconds * 1_000_000 + micros
-    store.client.zadd(
-        key, {member: now - 1_000_001 for member in store.client.zrange(key, 0, -1)}
+    client.zadd(
+        key, {member: now - 1_000_001 for member in client.zrange(key, 0, -1)}
     )
-    assert store.allow_ip("203.0.113.9")
-    assert store.client.zcard(key) == 1
+    assert limiter.retry_after("203.0.113.9") == 0
+    assert client.zcard(key) == 1
 
 
 @pytest.mark.parametrize(

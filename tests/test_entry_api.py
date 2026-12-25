@@ -14,6 +14,7 @@ from app.api_cache_http import CacheMiddleware
 from app.api_cache_payloads import PayloadBuilder
 from app.api_cache_source import BASE_TABLES, MONTH_TABLES, Snapshot, SnapshotReader
 from app.api_cache_store import CacheStore, encode
+from app.api_rate_limit import RateLimitMiddleware
 from app.blivedm.models.web import PopularityRedPocketV2NewMessage
 from app.event_ingestion import now_local
 from app.repositories.tables import month_str
@@ -33,6 +34,7 @@ def cache(monkeypatch):
     app.router.routes.extend(api_app.app.router.routes)
     app.state.api_cache = SimpleNamespace(store=store)
     app.add_middleware(CacheMiddleware, owner=app)
+    app.add_middleware(RateLimitMiddleware)
     with TestClient(app, client=("203.0.113.42", 123)) as http:
         yield store, http
     client.close()
@@ -200,11 +202,11 @@ def test_entry_shard_missing_body_or_digest_returns_503(cache, mode, query, iden
     assert absent.status_code == 200 and absent.json()["items"] == []
 
 
-def test_entry_shares_existing_rate_limit_and_supports_identity_encoding(cache):
+def test_entry_shares_existing_rate_limit_and_supports_identity_encoding(cache, isolated_api_limiter):
     store, client = cache
     publish(store)
     for _ in range(19):
-        assert store.allow_ip("203.0.113.42")
+        assert isolated_api_limiter.retry_after("203.0.113.42") == 0
     response = client.get("/gift/entry?uid=7", headers={"Accept-Encoding": "identity"})
     assert response.status_code == 200 and "content-encoding" not in response.headers
     assert response.headers["cache-control"] == "no-store"

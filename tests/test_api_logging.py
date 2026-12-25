@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from app import bootstrap, config, logging_setup, monitoring_jobs, runtime_state
 from app.api_cache import ApiCache
 from app.api_cache_http import CacheMiddleware
+from app.api_rate_limit import RateLimitMiddleware
 from app.api_cache_store import CacheUnavailable
 from app.api_request_logging import RequestLoggingMiddleware
 from app.logging_setup import API_LOG_MAX_BYTES, ApiLogHandler, api_log_context, configure_logging
@@ -146,7 +147,7 @@ def test_rotation_retention_can_be_disabled(tmp_path, retention_days):
 
 
 @pytest.mark.parametrize("status", [200, 400, 429, 503])
-def test_cache_short_circuits_are_logged_once(status, routed_logs, monkeypatch):
+def test_cache_short_circuits_are_logged_once(status, routed_logs, monkeypatch, isolated_api_limiter):
     monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
 
     def read(*args):
@@ -156,14 +157,15 @@ def test_cache_short_circuits_are_logged_once(status, routed_logs, monkeypatch):
 
         return gzip.compress(b"[]")
 
+    monkeypatch.setattr(isolated_api_limiter, "retry_after", lambda ip: 1 if status == 429 else 0)
     store = SimpleNamespace(
-        allow_ip=lambda ip: status != 429,
         read=read,
         faults=SimpleNamespace(record=lambda *args: None),
     )
     app = FastAPI()
     app.state.api_cache = SimpleNamespace(store=store)
     app.add_middleware(CacheMiddleware, owner=app)
+    app.add_middleware(RateLimitMiddleware)
     url = "/gift/sc" if status == 400 else "/gift?month=202610&token=hidden-value"
     with TestClient(RequestLoggingMiddleware(app), client=("127.0.0.1", 12345)) as client:
         response = client.get(url, headers={"EO-Connecting-IP": "203.0.113.5"})

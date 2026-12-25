@@ -72,6 +72,8 @@ _TEST_ENV = {
     # Legacy report characterization is deliberately offline; new cache tests
     # explicitly enable the production cache-only middleware with isolated Redis.
     "API_CACHE_ENABLED": "0",
+    "API_DAILY_LIMIT_PER_IP": "",
+    "API_RATE_LIMIT_PER_IP": "",
     "DB_HOST": "127.0.0.1",
     "DB_USER": "vr_test",
     "DB_PASSWORD": "vr_test",
@@ -213,6 +215,20 @@ def isolated_end_snapshots(monkeypatch):
     monkeypatch.setattr(runtime_state, "SESSION_ATTRIBUTION_PAUSED", set())
     monkeypatch.setattr(runtime_state, "RECOVERED_LIVE_AT", {})
     monkeypatch.setattr(runtime_state, "RECENT_LIVE_AT", {})
+
+
+@pytest.fixture(autouse=True)
+def isolated_api_limiter(monkeypatch):
+    """Business requests must never reach the configured Redis during offline tests."""
+    import fakeredis
+
+    from app import api_rate_limit
+
+    client = fakeredis.FakeRedis(db=5)
+    limiter = api_rate_limit.ApiRateLimiter(client, prefix="test:api")
+    monkeypatch.setattr(api_rate_limit, "limiter", limiter)
+    yield limiter
+    client.close()
 
 
 @pytest.fixture(autouse=True)

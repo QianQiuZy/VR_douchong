@@ -1,4 +1,4 @@
-"""Cache-only GET transport and shared per-IP admission for public APIs."""
+"""Cache-only GET transport, HTTP request identity and in-flight capacity."""
 
 from __future__ import annotations
 
@@ -155,21 +155,10 @@ class CacheMiddleware:
             return await self.app(scope, receive, send)
         request = Request(scope)
         service = getattr(self.owner.state, "api_cache", None)
-        try:
-            if service is None:
-                raise CacheUnavailable("cache lifecycle not started")
-            allowed = await anyio.to_thread.run_sync(
-                service.store.allow_ip, client_ip(request)
-            )
-        except (redis.RedisError, CacheUnavailable) as exc:
-            return await self.failure(service, exc)(scope, receive, send)
-        if not allowed:
-            response = JSONResponse(
-                {"error": "请求过于频繁"},
-                status_code=429,
-                headers={"Retry-After": "1", "Cache-Control": "no-store"},
-            )
-            return await response(scope, receive, send)
+        if service is None:
+            return await self.failure(
+                service, CacheUnavailable("cache lifecycle not started")
+            )(scope, receive, send)
         if not self.gate.acquire(blocking=False):
             return await self.failure(
                 service, CacheUnavailable("API in-flight capacity exhausted")

@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from app import api_app, config, gift, runtime_state, whale_metrics
+from app import api_app, api_rate_limit, config, gift, runtime_state, whale_metrics
 from app.api_cache import ApiCache
 from app.api_cache_http import LIVE_SESSIONS_WITH_STATS_CACHE_PATH, CacheMiddleware
 from app.api_cache_source import BudgetConnection, SnapshotReader
@@ -88,6 +88,8 @@ def services(monkeypatch):
         redis.Redis(host="127.0.0.1", port=int(redis_port), db=1),
     )
     prefix = "integration:api:" + uuid.uuid4().hex
+    rate_client = redis.Redis(host="127.0.0.1", port=int(redis_port), db=5)
+    monkeypatch.setattr(api_rate_limit, "limiter", api_rate_limit.ApiRateLimiter(rate_client, prefix))
     store = CacheStore(client, prefix=prefix)
     assert store.acquire()
     start_date, _ = month_range(month_str())
@@ -159,10 +161,11 @@ def services(monkeypatch):
     yield store, engine, Session, start
     store.release()
     # Exact prefix ownership; leave any other logical DBs and services untouched.
-    owned = list(client.scan_iter(match=store.key("*")))
-    if owned:
-        client.delete(*owned)
-    client.close()
+    for connection in (client, rate_client):
+        owned = list(connection.scan_iter(match=store.key("*")))
+        if owned:
+            connection.delete(*owned)
+        connection.close()
     Base.metadata.drop_all(engine)
     engine.dispose()
 
@@ -219,6 +222,7 @@ def test_mysql_redis_prewarm_matches_all_five_public_payloads_and_sql_budget(
     app.router.routes.extend(api_app.app.router.routes)
     app.state.api_cache = cache
     app.add_middleware(CacheMiddleware, owner=app)
+    app.add_middleware(api_rate_limit.RateLimitMiddleware)
     monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
     monkeypatch.setattr(
         gift, "Session", lambda: pytest.fail("cache HTTP reads must have zero SQL")
@@ -334,6 +338,7 @@ def test_real_annual_cache_totals_and_history_changes_add_no_http_sql(services, 
     app.router.routes.extend(api_app.app.router.routes)
     app.state.api_cache = cache
     app.add_middleware(CacheMiddleware, owner=app)
+    app.add_middleware(api_rate_limit.RateLimitMiddleware)
     try:
         cache.prewarm()
         history_reads.clear()
@@ -1106,6 +1111,7 @@ def test_real_entry_writes_archive_rollback_late_duplicates_and_cached_queries(s
         app.router.routes.extend(api_app.app.router.routes)
         app.state.api_cache = cache
         app.add_middleware(CacheMiddleware, owner=app)
+        app.add_middleware(api_rate_limit.RateLimitMiddleware)
         with TestClient(app, client=("203.0.113.46", 123)) as client:
             room = client.get("/gift/entry?room_id=111111")
             assert room.status_code == 200
@@ -1154,12 +1160,17 @@ def test_real_entry_hour_window_merges_previous_archive_and_current_hot_rows(ser
             connection.execute(text(f"DROP TABLE IF EXISTS `{archive}`"))
 
 
-def test_real_lua_two_ips_and_parallel_workers_share_per_ip_limit(services):
+def test_real_lua_two_ips_and_parallel_workers_share_per_ip_limit(services, monkeypatch):
     store, _engine, _Session, _start = services
+    monkeypatch.setattr(config, "API_CACHE_ENABLED", True)
+    limiter = api_rate_limit.limiter
     with ThreadPoolExecutor(max_workers=20) as executor:
-        values = list(executor.map(lambda _: store.allow_ip("203.0.113.8"), range(60)))
-    assert sum(values) == 20
-    assert sum(store.allow_ip("203.0.113.9") for _ in range(20)) == 20
+        delays = list(executor.map(lambda _: limiter.retry_after("203.0.113.8"), range(60)))
+    assert delays.count(0) == 20
+    assert delays.count(1) == 40
+    assert all(limiter.retry_after("203.0.113.9") == 0 for _ in range(20))
+    assert not store.client.exists(store.key("ip:203.0.113.8"), store.key("daily:203.0.113.8"))
+    assert limiter.client.ttl(store.key("daily:203.0.113.8")) in range(86401)
 
 
 def test_real_atomic_generations_and_readiness_expiry(services):
@@ -1205,6 +1216,7 @@ def test_real_room_visibility_keeps_mysql_writes_and_complete_snapshots(services
     app.state.api_cache = cache
     app.add_middleware(CacheMiddleware, owner=app)
     app.add_middleware(room_visibility.RoomVisibilityMiddleware)
+    app.add_middleware(api_rate_limit.RateLimitMiddleware)
     auth = {"X-API-Key": api_app.API_SECRET}
     try:
         with TestClient(app, client=("203.0.113.71", 123)) as client:

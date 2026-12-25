@@ -10,7 +10,9 @@
 - 数据许可：上述三个 host 对外提供的直播统计数据集，在本项目有权许可的范围内采用 **CC BY-NC-SA 4.0**；使用与公开分享条件见 [数据许可说明](../LICENSE-DATA.md)。软件代码采用 GPL-3.0-or-later（GPL 第 3 版或由使用者选择的任何后续版本）。
 - 返回格式：`application/json`。
 - 错误响应：统一返回 `{"error": "错误信息"}`，并配合相应的 HTTP 状态码。
-- 十个 API 按实际客户端 IP 合计限流，每滚动秒最多放行 20 次，超额返回 `429 {"error":"请求过于频繁"}` 和 `Retry-After: 1`。
+- 同一站点的十个业务接口按实际客户端 IP 合计，每天默认最多请求 4320 次，北京时间每天 06:00 重置。参数或鉴权错误、触发秒限的请求也计入日额度。`/health/check` 不计入。
+- 按默认额度，从第 4321 次请求起统一返回 `429 {"error":"请求过于频繁"}`，`Retry-After` 为距下次 06:00 的剩余秒数（向上取整）。正常缓存模式下每滚动秒最多放行 20 次，仅触发秒限时返回相同的 429 和 `Retry-After: 1`。
+- 限流 Redis 不可用时，业务接口返回 `503 {"error":"接口限流服务暂不可用"}` 和 `Retry-After: 1`。
 - 默认六类 GET 从 Redis DB2 返回预热数据。未就绪、缺失、损坏、Redis 故障、当前快照超过 30 秒或在途请求过载时返回 `503 {"error":"接口缓存暂不可用"}` 和 `Retry-After: 1`，不直接回源 MySQL。
 - 正常缓存响应支持 gzip，携带 `Vary: Accept-Encoding`；正常缓存响应与 429/503 均设置 `Cache-Control: no-store`。未知但合法的月份/房间保持原空结果语义。
 - `API_CACHE_ENABLED=0` 是离线诊断旧路径，其报表并发容量耗尽仍返回 `503 {"error":"报表请求繁忙"}`；新增 `/gift/entry` 仍返回 `503`，不提供 MySQL 直读路径。
@@ -487,7 +489,7 @@
 }
 ```
 
-本月或滚动窗口无记录时，HTTP `200` 返回 `items: []`。历史月在指定房间或 UID 下没有匹配记录时，HTTP `200` 的同一结构额外包含 `"status": "unavailable"`，`items` 为空。只有后台完成数据读取并确认无数据才返回 unavailable；缓存缺失/故障返回 `503`，请求超限返回 `429`，二者均包含 `Retry-After: 1`。
+本月或滚动窗口无记录时，HTTP `200` 返回 `items: []`。历史月在指定房间或 UID 下没有匹配记录时，HTTP `200` 的同一结构额外包含 `"status": "unavailable"`，`items` 为空。只有后台完成数据读取并确认无数据才返回 unavailable；缓存缺失或故障返回 `503` 和 `Retry-After: 1`。请求超限时，按[通用约定](#通用约定)返回 `429` 和对应的 `Retry-After`。
 
 所有模式的访客 `items` 均读 Redis，月度缓存一般每 10 秒更新，历史数据启动时全量预热，随后默认每 5 分钟检查 Redis DB2 的变更月份，只刷新已标记的月份；归档和迟到写入在提交成功后按月标记。时间带 `+08:00`，有毫秒精度时保留小数；访客记录不包含用户名、事件来源、接收时间、计数或快照字段。
 
@@ -536,7 +538,7 @@ curl -sS https://vup.qianqiuzy.cn/health/check
 | `sample_duration_ms` | 一轮采样耗时；依赖失败时采样间隔会加上探测耗时 |
 | `dependencies.database` | 独立短连接检查当前库的 `attention.attention` 列。缺列或不允许 NULL 时为 `schema_mismatch`，总体返回 HTTP 503。连接或查询失败时为 `unavailable` |
 | `dependencies.database_pool` | 业务 SQLAlchemy 连接池的 `size`、`checked_in`、`checked_out`、`overflow`、`max_overflow`、`capacity`、取连接超时和回收周期；满载为 `exhausted` |
-| `dependencies.redis` | `metrics`（配置的 Redis DB）、`whale_db1`、`api_db2`、`danmaku_users_db3`、`danmaku_rank_db4` 五类用途分别执行 PING，返回状态、耗时和异常类型；不读写业务键，不证明历史数据完整性 |
+| `dependencies.redis` | `metrics`（配置的 Redis DB）、`whale_db1`、`api_db2`、`danmaku_users_db3`、`danmaku_rank_db4`、`rate_limit_db5` 六类用途分别执行 PING，返回状态、耗时和异常类型；不读写业务键，不证明历史数据完整性 |
 | `collector.loop_responsive` | 采集事件循环能否在两秒内返回状态快照；未启动、已停止或无响应均不健康 |
 | `collector.http_pool` | 共享 aiohttp 连接池的状态、`limit`（0 为不设总上限）、`limit_per_host`、`acquired`、`waiting`、`idle` |
 | `collector.rooms` | `configured` 为配置房间数，`connected` 为已连接且鉴权成功的房间数，`not_connected` 为其余房间数。其中处于每日计划重连的房间另计入 `daily_reconnecting`，该状态视为健康。逐房间状态包括 `not_started`、`connecting`、`authenticating`、`connected`、`stopped`、`daily-reconnecting` |

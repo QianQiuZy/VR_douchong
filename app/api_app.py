@@ -54,7 +54,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as OrmSession
 
 from .data_types import valid_room_id
-from . import config, danmaku_metrics, health_check, room_config, room_visibility, rounded_concurrency, runtime_state
+from . import (
+    api_rate_limit, config, danmaku_metrics, health_check, room_config, room_visibility,
+    rounded_concurrency, runtime_state,
+)
 from .metrics_runtime import active_concurrency, live_concurrency_fields
 from .api_cache_http import (
     GIFT_PATH,
@@ -118,6 +121,7 @@ async def cache_lifespan(application: FastAPI):
     finally:
         await asyncio.to_thread(health_check.service.close)
         await asyncio.to_thread(room_visibility.get_store().close)
+        await asyncio.to_thread(api_rate_limit.limiter.client.close)
 
 
 @asynccontextmanager
@@ -141,6 +145,7 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=cache_li
 app.add_middleware(CacheMiddleware, owner=app)
 # Wrap the cache so visibility also filters its direct responses.
 app.add_middleware(room_visibility.RoomVisibilityMiddleware)
+app.add_middleware(api_rate_limit.RateLimitMiddleware)
 app.add_middleware(HealthTrackingMiddleware)
 
 

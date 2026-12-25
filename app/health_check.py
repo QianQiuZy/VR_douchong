@@ -64,6 +64,7 @@ def redis_clients():
         "api_db2": redis_db_url(config.REDIS_URL, 2),
         "danmaku_users_db3": redis_db_url(config.REDIS_URL, 3),
         "danmaku_rank_db4": redis_db_url(config.REDIS_URL, 4),
+        "rate_limit_db5": redis_db_url(config.REDIS_URL, 5),
     }
     return {role: redis.Redis.from_url(
         url, socket_connect_timeout=2, socket_timeout=2,

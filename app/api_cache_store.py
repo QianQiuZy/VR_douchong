@@ -39,14 +39,14 @@ return 1
 """
 
 # Redis admits a query before the client sends it to MySQL. This small guard
-# absorbs dispatch jitter without changing the HTTP IP rate-limit window.
+# absorbs dispatch jitter.
 SQL_BUDGET_WINDOW_US = 1_020_000
 
 # Half-open rolling window in integer microseconds.
 WINDOW_SCRIPT = """
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
-local window = tonumber(ARGV[3] or '1000000')
+local window = tonumber(ARGV[3])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
 if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
     local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
@@ -206,7 +206,6 @@ class CacheStore:
         self.max_bytes = config.API_CACHE_MAX_BYTES
         self.max_age = config.API_CACHE_MAX_AGE_SECONDS
         self.sql_limit = config.API_CACHE_SQL_PER_SECOND
-        self.ip_limit = config.API_RATE_LIMIT_PER_IP
         self.owner = uuid.uuid4().hex
 
     def key(self, suffix: str) -> str:
@@ -247,12 +246,6 @@ class CacheStore:
     def clock(self) -> float:
         seconds, micros = self.client.time()
         return seconds + micros / 1_000_000
-
-    def allow_ip(self, ip: str) -> bool:
-        allowed, _ = self.client.eval(
-            WINDOW_SCRIPT, 1, self.key(f"ip:{ip}"), self.ip_limit, uuid.uuid4().hex
-        )
-        return bool(allowed)
 
     def take_sql(self, stop: threading.Event, *, require_lease: bool = True) -> None:
         while not stop.is_set():
