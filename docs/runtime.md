@@ -205,7 +205,9 @@ DB4 排行丢失时，单场和月度的 `danmaku_dependency.status` 返回 `par
 - 缓存按月分代原子发布。旧代短暂保留后回收，发布前用 `MEMORY USAGE SAMPLES 0` 核算所有现有分代及待发布分代，超出 `API_CACHE_MAX_BYTES` 时保留原快照。该预算默认 96 MiB。通过可见性和校验检查的单房响应可直接返回 gzip。访客月查询按房间和 UID 读取分片，依据独立索引区分空结果与损坏分片。索引中的分片缺正文或校验值时返回 503。最近 10 分钟和 1 小时窗口使用独立正文。建议保留 Redis 持久化及 `noeviction` 策略。`API_CACHE_ENABLED=0` 用于离线诊断，关闭缓存后旧 GET 会直接访问数据库。
 - 不记录正常预热/刷新/跳过日志；仅记录异常，按故障类别每分钟最多一次，日志不输出 SQL 参数、响应内容或凭据。内部指标保存在 `app.state.api_cache.metrics`。原业务、访问和连接池日志保持独立。
 
-配置项及默认值见 `.env.example`。Redis 与 MySQL 的[服务内存优化](./development-checks.md#可选的服务内存优化)全部可选，应用不会修改服务配置。每秒 SQL 条数、每 IP 每秒请求数和当前缓存年龄（秒）的上限分别为 9、20、30；填更大值不会放宽。当前正常响应及 429/503 使用 `Cache-Control: no-store`，避免 CDN 缓存错误响应或突破当前快照的新鲜度边界。
+配置项及默认值见 `.env.example`。Redis 与 MySQL 的[服务内存优化](./development-checks.md#可选的服务内存优化)全部可选，应用不会修改服务配置。每秒 SQL 条数、每 IP 每秒请求数和当前缓存年龄（秒）的上限分别为 9、20、30；填更大值不会放宽。
+
+源站正常响应及 429/503 使用 `Cache-Control: no-store`。官方站点的 EO 节点对匹配缓存规则的查询强制设置 10 秒 TTL，独立于源站快照刷新周期和年龄检查。排查数据延迟时还应看响应头 `EO-Cache-Status` 和 `Age`，不能仅凭 `no-store` 判断请求是否回源。示例见[斗虫 API 调用公约指南](./api-usage.md)。
 
 ## 旧版重复分桶的升级检查
 
